@@ -1106,6 +1106,46 @@ fn rd32(b: &[u8], off: usize) -> u32 {
     }
 }
 
+fn rd64(b: &[u8], off: usize) -> u64 {
+    if off + 8 <= b.len() {
+        u64::from_le_bytes([
+            b[off],
+            b[off + 1],
+            b[off + 2],
+            b[off + 3],
+            b[off + 4],
+            b[off + 5],
+            b[off + 6],
+            b[off + 7],
+        ])
+    } else {
+        0
+    }
+}
+
+fn pe_image_base(b: &[u8]) -> u64 {
+    if rd16(b, 0) == 0x5A4D {
+        let pe_off = rd32(b, 0x3C) as usize;
+        if pe_off + 24 + 32 <= b.len() && rd32(b, pe_off) == 0x0000_4550 {
+            return rd64(b, pe_off + 24 + 24);
+        }
+    }
+    0x1_4000_0000
+}
+
+fn valid_flag_name(s: &[u8]) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    let c0 = s[0];
+    if !(c0.is_ascii_alphabetic() || c0 == b'_') {
+        return false;
+    }
+    s[1..]
+        .iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
 fn load_image(path: &Path) -> Result<Vec<u8>, String> {
     let file = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
     if file.len() >= 64 && rd16(&file, 0) == 0x5A4D {
@@ -1164,6 +1204,8 @@ struct Bounds {
     text_hi: u64,
     rdata_lo: u64,
     rdata_hi: u64,
+    data_lo: u64,
+    data_hi: u64,
     pdata_lo: u64,
     pdata_hi: u64,
 }
@@ -1187,6 +1229,8 @@ fn parse_section_bounds(b: &[u8]) -> Option<Bounds> {
         text_hi: 0,
         rdata_lo: 0,
         rdata_hi: 0,
+        data_lo: 0,
+        data_hi: 0,
         pdata_lo: 0,
         pdata_hi: 0,
     };
@@ -1208,6 +1252,9 @@ fn parse_section_bounds(b: &[u8]) -> Option<Bounds> {
         } else if name == b".rdata" {
             out.rdata_lo = va;
             out.rdata_hi = va + virtual_size;
+        } else if name == b".data" {
+            out.data_lo = va;
+            out.data_hi = va + if virtual_size != 0 { virtual_size } else { raw_size };
         } else if name == b".pdata" {
             out.pdata_lo = va;
             out.pdata_hi = va + if raw_size != 0 { raw_size } else { virtual_size };
@@ -1917,6 +1964,108 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
     }
 }
 
+fn scan_fflags(img: &[u8], b: &Bounds) -> Vec<(String, u64)> {
+    let base = pe_image_base(img);
+    let r_lo = b.rdata_lo.min(img.len() as u64);
+    let r_hi = b.rdata_hi.min(img.len() as u64);
+    let d_lo = b.data_lo.min(img.len() as u64);
+    let d_hi = b.data_hi.min(img.len() as u64);
+    if r_hi <= r_lo || d_hi <= d_lo {
+        return Vec::new();
+    }
+    let mut flags: HashMap<String, u64> = HashMap::new();
+    let mut a = (r_lo + 7) & !7u64;
+    while a + 32 <= r_hi {
+        let off = a as usize;
+        let nptr = rd64(img, off);
+        if nptr >= base + r_lo && nptr < base + r_hi {
+            let nr = (nptr - base) as usize;
+            let end = (nr + 129).min(r_hi as usize);
+            if nr < end {
+                if let Some(nul) = img[nr..end].iter().position(|&c| c == 0) {
+                    let name_bytes = &img[nr..nr + nul];
+                    if valid_flag_name(name_bytes) {
+                        let qlen = rd64(img, off + 8);
+                        if qlen == nul as u64 {
+                            let vptr = rd64(img, off + 16);
+                            if vptr >= base + d_lo && vptr < base + d_hi {
+                                let meta = rd64(img, off + 24);
+                                let lo = meta & 0xFFFF_FFFF;
+                                let hi = meta >> 32;
+                                if lo != 0 && lo <= 0x100 && hi <= 0x100 {
+                                    if let Ok(name) = std::str::from_utf8(name_bytes) {
+                                        flags.entry(name.to_string()).or_insert(vptr - base);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        a += 8;
+    }
+    let mut t_lo = b.text_lo.min(img.len() as u64) as usize;
+    let t_hi = (b.text_hi.min(img.len() as u64) as usize).min(img.len());
+    let pat = [
+        0x48, 0x8B, 0x05, 0, 0, 0, 0, 0x48, 0x89, 0x05, 0, 0, 0, 0, 0x48, 0x8D, 0x05, 0, 0, 0,
+        0, 0x48, 0x89, 0x05, 0, 0, 0, 0, 0xC3,
+    ];
+    while t_lo + pat.len() <= t_hi {
+        if img[t_lo] != 0x48 {
+            t_lo += 1;
+            continue;
+        }
+        let mut match_ok = true;
+        for k in [0usize, 1, 2, 7, 8, 9, 14, 15, 16, 21, 22, 23, 28] {
+            if img[t_lo + k] != pat[k] {
+                match_ok = false;
+                break;
+            }
+        }
+        if !match_ok {
+            t_lo += 1;
+            continue;
+        }
+        let i = t_lo;
+        let d1 = rd32(img, i + 3) as i32 as i64;
+        let d2 = rd32(img, i + 10) as i32 as i64;
+        let d3 = rd32(img, i + 17) as i32 as i64;
+        let d4 = rd32(img, i + 24) as i32 as i64;
+        let g1 = (i as i64 + 7 + d1) as u64;
+        let g2 = (i as i64 + 14 + d2) as u64;
+        let obj = (i as i64 + 21 + d3) as u64;
+        let g3 = (i as i64 + 28 + d4) as u64;
+        let targets_ok = [g1, g2, g3].iter().all(|&x| x >= d_lo && x < d_hi);
+        if targets_ok
+            && obj >= d_lo
+            && obj + 0x18 <= d_hi
+            && obj % 8 == 0
+            && img.get(i + 28).copied() == Some(0xC3)
+        {
+            let nptr = rd64(img, (obj + 8) as usize);
+            if nptr >= base + r_lo && nptr < base + r_hi {
+                let nr = (nptr - base) as usize;
+                let end = (nr + 129).min(r_hi as usize);
+                if nr < end {
+                    if let Some(nul) = img[nr..end].iter().position(|&c| c == 0) {
+                        let name_bytes = &img[nr..nr + nul];
+                        if valid_flag_name(name_bytes) {
+                            if let Ok(name) = std::str::from_utf8(name_bytes) {
+                                flags.entry(name.to_string()).or_insert(obj);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        t_lo += 1;
+    }
+    let mut out: Vec<(String, u64)> = flags.into_iter().collect();
+    out.sort_by(|x, y| x.0.cmp(&y.0));
+    out
+}
+
 fn write_outputs(
     out_dir: &str,
     names: &[String],
@@ -1926,6 +2075,7 @@ fn write_outputs(
     version: &str,
     elapsed_s: f64,
     struct_body: &str,
+    fflags: &[(String, u64)],
 ) -> std::io::Result<()> {
     fs::create_dir_all(out_dir)?;
 
@@ -2085,6 +2235,46 @@ fn write_outputs(
     s.push_str(struct_body);
     fs::write(Path::new(out_dir).join("structs.hpp"), s)?;
 
+    let mut registry_rva = 0u64;
+    for i in 0..names.len() {
+        if names[i] == "Orion::Log::DataBank" && slots[i].rva != 0 {
+            registry_rva = slots[i].rva;
+            break;
+        }
+    }
+    let mut ff = String::new();
+    ff.push_str(&format!(
+        "// Orion Dumper - {} - {} fflags - {:.2}s | {}\n",
+        version,
+        fflags.len(),
+        elapsed_s,
+        K_HPP_LINK
+    ));
+    ff.push_str("#pragma once\n#include \"core/roblox/offsets/client.hpp\"\n\n#include <cstdint>\n#include <string>\n\n");
+    ff.push_str("namespace FFlagOffsets\n{\n");
+    ff.push_str(&format!(
+        "inline std::string ClientVersion = \"version-{}\";\n\n",
+        version
+    ));
+    ff.push_str("namespace FFlagList\n{\n");
+    ff.push_str(&format!(
+        "inline const uintptr_t Pointer = REBASE(0x{:X});\n",
+        registry_rva
+    ));
+    ff.push_str("inline constexpr uintptr_t ToFlag = 0x30;\n");
+    ff.push_str("inline constexpr uintptr_t ToValue = 0x20;\n");
+    ff.push_str("} // namespace FFlagList\n\n");
+    ff.push_str("namespace FFlags\n{\n");
+    for (name, rva) in fflags {
+        ff.push_str(&format!(
+            "inline const uintptr_t {} = REBASE(0x{:x});\n",
+            name, rva
+        ));
+    }
+    ff.push_str("} // namespace FFlags\n\n");
+    ff.push_str("} // namespace FFlagOffsets\n");
+    fs::write(Path::new(out_dir).join("fflags.hpp"), ff)?;
+
     let _ = (written, resolved, confirmed, lay_resolved, struct_count);
     Ok(())
 }
@@ -2159,7 +2349,7 @@ fn usage(prog: &str) {
     eprintln!("  -h, --help             show this help");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp and structs.hpp");
+    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, structs.hpp and fflags.hpp");
 }
 
 fn main() {
@@ -2599,6 +2789,7 @@ fn main() {
         K_LAY_ROWS.len()
     ));
 
+    let fflags = scan_fflags(&d.img, &b);
     let st = Stage::begin(9, STAGES, "Writing outputs");
     let elapsed_s = wall.elapsed().as_secs_f64();
     if let Err(e) = write_outputs(
@@ -2610,18 +2801,20 @@ fn main() {
         &version,
         elapsed_s,
         &struct_res.body,
+        &fflags,
     ) {
         fail(&format!("cannot write outputs: {}", e));
     }
     let (struct_count, field_count, enc_count) = struct_stats(&struct_res.body);
     st.done(&format!(
-        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) -> {}",
+        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) + fflags.hpp ({}) -> {}",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
         struct_count,
         field_count,
         enc_count,
         enc_count,
+        fflags.len(),
         out_dir
     ));
 
