@@ -1161,5 +1161,5 @@ pub static K_HPP_ALIASES: &[HppAlias] = &[
     HppAlias { qual: "Orion::Luau::LuaBClone", name: "Tclone" },
 ];
 
-pub const K_HPP_BANNER: &str = "// Orion Dumper - 52ce6b53b208434f - 406 (+2 aliases) | https://discord.gg/GSm6gcUA6";
+pub const K_HPP_LINK: &str = "https://discord.gg/GSm6gcUA6";
 

@@ -3,10 +3,12 @@
 
 mod orion_data;
 mod orion_signatures;
+mod orion_structs;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use orion_data::*;
 use orion_signatures::*;
+use orion_structs::*;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -1294,6 +1296,627 @@ fn version_tag(exe_path: &Path) -> String {
     "unknown".to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum STag {
+    None,
+    Base,
+    Stored,
+    Addr,
+    PtrAddr,
+    BaseMinusS,
+    IdxMinusS,
+    AddrMinusV,
+    AddrPlusV,
+    AddrXorV,
+}
+
+fn gpr_idx(r: Register) -> i32 {
+    let n = r as u32;
+    match n {
+        1..=4 => (n - 1) as i32,
+        5..=20 => (n - 5) as i32,
+        21..=36 => (n - 21) as i32,
+        37..=52 => (n - 37) as i32,
+        53..=68 => (n - 53) as i32,
+        _ => -1,
+    }
+}
+
+fn tag_of(tags: &[STag; 16], r: Register) -> STag {
+    let i = gpr_idx(r);
+    if i >= 0 {
+        tags[i as usize]
+    } else {
+        STag::None
+    }
+}
+
+fn set_tag(tags: &mut [STag; 16], r: Register, t: STag) {
+    let i = gpr_idx(r);
+    if i >= 0 {
+        tags[i as usize] = t;
+    }
+}
+
+fn enc_operand(tags: &[STag; 16], ins: &Instruction, k: u32, d: i64) -> (u8, STag, i64) {
+    let kind = ins.op_kind(k);
+    if kind == OpKind::Register {
+        return (0, tag_of(tags, ins.op_register(k)), 0);
+    }
+    if kind == OpKind::Memory {
+        let base = ins.memory_base();
+        let index = ins.memory_index();
+        let disp = ins.memory_displacement64() as i32 as i64;
+        if base == Register::RIP {
+            return (1, STag::None, 0);
+        }
+        let bt = if base != Register::None { tag_of(tags, base) } else { STag::None };
+        let it = if index != Register::None { tag_of(tags, index) } else { STag::None };
+        if disp == d && (it == STag::IdxMinusS || bt == STag::IdxMinusS) {
+            return (2, STag::IdxMinusS, 0);
+        }
+        if disp == d && base != Register::None {
+            return (1, STag::Stored, 0);
+        }
+        if disp == 0 && matches!(bt, STag::Addr | STag::PtrAddr) && index == Register::None {
+            return (1, STag::Stored, 0);
+        }
+        return (1, STag::None, 0);
+    }
+    if let Ok(v) = ins.try_immediate(k) {
+        return (3, STag::None, v as i64);
+    }
+    (4, STag::None, 0)
+}
+
+fn enc_mark_base(tags: &mut [STag; 16], ins: &Instruction, k: u32, d: i64) {
+    if ins.op_kind(k) != OpKind::Memory {
+        return;
+    }
+    let base = ins.memory_base();
+    if base == Register::None || base == Register::RIP {
+        return;
+    }
+    let disp = ins.memory_displacement64() as i32 as i64;
+    if disp == d && tag_of(tags, base) == STag::None {
+        set_tag(tags, base, STag::Base);
+    }
+}
+
+fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
+    let mut tags = [STag::None; 16];
+    let mut modes: Vec<u8> = Vec::new();
+    for ins in insns {
+        let m = ins.mnemonic();
+        let oc = ins.op_count();
+        if m == Mnemonic::Lea
+            && oc == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Memory
+        {
+            let dst = ins.op_register(0);
+            let base = ins.memory_base();
+            let index = ins.memory_index();
+            let disp = ins.memory_displacement64() as i32 as i64;
+            if base == Register::RIP {
+                set_tag(&mut tags, dst, STag::None);
+                continue;
+            }
+            let bi = if base != Register::None { gpr_idx(base) } else { -1 };
+            let ii = if index != Register::None { gpr_idx(index) } else { -1 };
+            let bt = if bi >= 0 { tags[bi as usize] } else { STag::None };
+            let it = if ii >= 0 { tags[ii as usize] } else { STag::None };
+            if base != Register::None && disp == d && ii < 0 {
+                if bi >= 0 && tags[bi as usize] == STag::None {
+                    tags[bi as usize] = STag::Base;
+                }
+                set_tag(&mut tags, dst, STag::Addr);
+            } else if matches!(bt, STag::Addr | STag::PtrAddr)
+                || matches!(it, STag::Addr | STag::PtrAddr)
+            {
+                set_tag(&mut tags, dst, STag::AddrPlusV);
+            } else {
+                set_tag(&mut tags, dst, STag::None);
+            }
+            continue;
+        }
+        if matches!(
+            m,
+            Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsxd | Mnemonic::Movsx
+        ) && oc == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Memory
+        {
+            enc_mark_base(&mut tags, ins, 1, d);
+            let (kind, t, _) = enc_operand(&tags, ins, 1, d);
+            if kind == 2 {
+                modes.push(2);
+            }
+            let dst = ins.op_register(0);
+            set_tag(&mut tags, dst, if kind == 1 { t } else { STag::None });
+            continue;
+        }
+        if m == Mnemonic::Mov
+            && oc == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Register
+        {
+            let dst = ins.op_register(0);
+            let src = ins.op_register(1);
+            if gpr_idx(dst) == gpr_idx(src) {
+                set_tag(&mut tags, dst, STag::None);
+            } else {
+                let t = tag_of(&tags, src);
+                set_tag(&mut tags, dst, t);
+            }
+            continue;
+        }
+        if m == Mnemonic::Mov
+            && oc == 2
+            && ins.op_kind(0) == OpKind::Memory
+            && ins.op_kind(1) == OpKind::Register
+        {
+            let base = ins.memory_base();
+            let index = ins.memory_index();
+            let disp = ins.memory_displacement64() as i32 as i64;
+            let st = tag_of(&tags, ins.op_register(1));
+            if base != Register::None && base != Register::RIP {
+                let bt = tag_of(&tags, base);
+                let addr_is_field = disp == d
+                    || (disp == 0
+                        && index == Register::None
+                        && matches!(bt, STag::Addr | STag::PtrAddr));
+                if addr_is_field {
+                    match st {
+                        STag::AddrMinusV => modes.push(2),
+                        STag::AddrPlusV => modes.push(1),
+                        STag::AddrXorV => modes.push(3),
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+        if m == Mnemonic::Xor
+            && oc == 2
+            && ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Register
+            && gpr_idx(ins.op_register(0)) == gpr_idx(ins.op_register(1))
+        {
+            set_tag(&mut tags, ins.op_register(0), STag::None);
+            continue;
+        }
+        if matches!(m, Mnemonic::Sub | Mnemonic::Add | Mnemonic::Xor)
+            && oc == 2
+            && ins.op_kind(0) == OpKind::Register
+        {
+            let dst = ins.op_register(0);
+            let dt = tag_of(&tags, dst);
+            let (sk, st, imm) = enc_operand(&tags, ins, 1, d);
+            if sk == 2 {
+                modes.push(2);
+                set_tag(&mut tags, dst, STag::None);
+                continue;
+            }
+            if sk == 3 {
+                if m == Mnemonic::Add && dt == STag::BaseMinusS && imm == d {
+                    set_tag(&mut tags, dst, STag::AddrMinusV);
+                    modes.push(2);
+                } else if m == Mnemonic::Add && dt == STag::None && imm == d {
+                    set_tag(&mut tags, dst, STag::PtrAddr);
+                } else if dt != STag::None {
+                    set_tag(&mut tags, dst, STag::None);
+                }
+                continue;
+            }
+            match m {
+                Mnemonic::Sub => {
+                    if dt == STag::Stored && matches!(st, STag::Addr | STag::PtrAddr) {
+                        modes.push(1);
+                        set_tag(&mut tags, dst, STag::None);
+                    } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::Stored {
+                        modes.push(2);
+                        set_tag(&mut tags, dst, STag::None);
+                    } else if dt == STag::Base && st == STag::Stored {
+                        set_tag(&mut tags, dst, STag::BaseMinusS);
+                    } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::None {
+                        set_tag(&mut tags, dst, STag::AddrMinusV);
+                    } else if matches!(
+                        dt,
+                        STag::None | STag::Base | STag::Stored | STag::Addr | STag::PtrAddr
+                    ) && st == STag::Stored
+                    {
+                        if dt == STag::Base {
+                            set_tag(&mut tags, dst, STag::BaseMinusS);
+                        } else {
+                            set_tag(&mut tags, dst, STag::IdxMinusS);
+                            if dt == STag::Stored {
+                                set_tag(&mut tags, dst, STag::None);
+                            }
+                        }
+                    } else {
+                        set_tag(&mut tags, dst, STag::None);
+                    }
+                }
+                Mnemonic::Add => {
+                    let da = matches!(dt, STag::Addr | STag::PtrAddr);
+                    let sa = matches!(st, STag::Addr | STag::PtrAddr);
+                    if (da || dt == STag::Stored) && (sa || st == STag::Stored) && dt != st {
+                        if (da && st == STag::Stored) || (dt == STag::Stored && sa) {
+                            modes.push(4);
+                        }
+                        set_tag(&mut tags, dst, STag::None);
+                    } else if da && st == STag::None {
+                        set_tag(&mut tags, dst, STag::AddrPlusV);
+                    } else {
+                        set_tag(&mut tags, dst, STag::None);
+                    }
+                }
+                Mnemonic::Xor => {
+                    if (matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::Stored)
+                        || (dt == STag::Stored && matches!(st, STag::Addr | STag::PtrAddr))
+                    {
+                        modes.push(3);
+                        set_tag(&mut tags, dst, STag::None);
+                    } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::None {
+                        set_tag(&mut tags, dst, STag::AddrXorV);
+                    } else {
+                        set_tag(&mut tags, dst, STag::None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    modes
+}
+
+fn classify_enc_at(img: &[u8], site: u64, row: &EncRow) -> Option<u8> {
+    let plen = row.len as usize;
+    let s = usize::try_from(site).ok()?;
+    if s + plen > img.len() {
+        return None;
+    }
+    let mut insns: Vec<Instruction> = Vec::new();
+    let mut dec = Decoder::with_ip(64, &img[s..s + plen], site, DecoderOptions::NONE);
+    let mut used = 0usize;
+    while used < plen {
+        let ins = dec.decode();
+        if ins.is_invalid() || ins.len() == 0 {
+            return None;
+        }
+        used += ins.len() as usize;
+        insns.push(ins);
+        if insns.len() > 64 {
+            return None;
+        }
+    }
+    if used != plen {
+        return None;
+    }
+    let di = *insns.get(row.d_insn as usize)?;
+    let d: i64 = if row.d_kind == 0 {
+        let mut dv = None;
+        for k in 0..di.op_count() {
+            if di.op_kind(k) == OpKind::Memory {
+                dv = Some(di.memory_displacement64() as i32 as i64);
+                break;
+            }
+        }
+        dv?
+    } else {
+        let mut dv = None;
+        for k in 0..di.op_count() {
+            if let Ok(v) = di.try_immediate(k) {
+                dv = Some(v as i32 as i64);
+                break;
+            }
+        }
+        dv?
+    };
+    classify_enc(&insns, d).into_iter().next()
+}
+
+fn decode_witness_disp(img: &[u8], off: usize) -> Option<u32> {
+    let ins = decode_at(img, off as u64)?;
+    for k in 0..ins.op_count() {
+        if ins.op_kind(k) == OpKind::Memory {
+            let base = ins.memory_base();
+            if base != Register::None && base != Register::RIP {
+                return Some((ins.memory_displacement64() & 0xFFFF_FFFF) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn masked_eq(seg: &[u8], pat: &[u8], mask: &[u8]) -> bool {
+    for i in 0..seg.len() {
+        if mask[i] == 1 && seg[i] != pat[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn substitute_structs(
+    locals: &[Option<i64>],
+    enc_by_tok: &[Option<u8>],
+) -> (String, usize, usize) {
+    let tmpl = K_STRUCT_TMPL;
+    let mut out = String::with_capacity(tmpl.len() + 1024);
+    let mut i = 0usize;
+    let mut fok = 0usize;
+    let mut eok = 0usize;
+    while i < tmpl.len() {
+        let rest = &tmpl[i..];
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'@'
+            && bytes[1] == b'@'
+            && (bytes[2] == b'F' || bytes[2] == b'E')
+        {
+            let kind = bytes[2];
+            let mut j = 3usize;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > 3
+                && j + 1 < bytes.len()
+                && bytes[j] == b'@'
+                && bytes[j + 1] == b'@'
+            {
+                let id: usize = rest[3..j].parse().unwrap_or(usize::MAX);
+                if kind == b'F' {
+                    match locals.get(id).copied().flatten() {
+                        Some(v) => {
+                            out.push_str(&format!("// +0x{:X}", v));
+                            fok += 1;
+                        }
+                        None => out.push_str("// +0x?"),
+                    }
+                } else {
+                    match enc_by_tok.get(id).copied().flatten() {
+                        Some(m) => {
+                            out.push_str(&format!("vmval{}", m));
+                            eok += 1;
+                        }
+                        None => out.push_str("vmval0"),
+                    }
+                }
+                i += j + 2;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, fok, eok)
+}
+
+struct StructRes {
+    body: String,
+    fields_ok: usize,
+    fields_total: usize,
+    enc_ok: usize,
+    enc_total: usize,
+}
+
+fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
+    let img = &d.img;
+    let nw = K_WIT_ROWS.len();
+    let ne = K_ENC_ROWS.len();
+    let n = nw + ne;
+    let mut next: Vec<[i32; 256]> = Vec::new();
+    next.push([-1i32; 256]);
+    let mut fail: Vec<i32> = vec![0];
+    let mut term: Vec<i32> = vec![-1];
+    let mut term_next: Vec<i32> = vec![-1; n];
+    let mut aoff = vec![0usize; n];
+    let mut alen = vec![0usize; n];
+    for id in 0..n {
+        let anchor: &[u8] = if id < nw {
+            let r = &K_WIT_ROWS[id];
+            if r.kind != 1 && r.kind != 2 {
+                continue;
+            }
+            aoff[id] = r.ao as usize;
+            alen[id] = r.al as usize;
+            let o = r.off as usize + r.ao as usize;
+            &K_WIT_BYTES[o..o + r.al as usize]
+        } else {
+            let r = &K_ENC_ROWS[id - nw];
+            aoff[id] = r.ao as usize;
+            alen[id] = r.al as usize;
+            let o = r.off as usize + r.ao as usize;
+            &K_ENC_BYTES[o..o + r.al as usize]
+        };
+        let mut v = 0i32;
+        for &c in anchor {
+            let ci = c as usize;
+            let mut u = next[v as usize][ci];
+            if u < 0 {
+                u = next.len() as i32;
+                next[v as usize][ci] = u;
+                next.push([-1i32; 256]);
+                fail.push(0);
+                term.push(-1);
+            }
+            v = u;
+        }
+        term_next[id] = term[v as usize];
+        term[v as usize] = id as i32;
+    }
+    let mut order: Vec<i32> = Vec::new();
+    for c in 0..256 {
+        let u = next[0][c];
+        if u < 0 {
+            next[0][c] = 0;
+        } else {
+            fail[u as usize] = 0;
+            order.push(u);
+        }
+    }
+    let mut oi = 0usize;
+    while oi < order.len() {
+        let v = order[oi] as usize;
+        for c in 0..256 {
+            let u = next[v][c];
+            if u < 0 {
+                next[v][c] = next[fail[v] as usize][c];
+            } else {
+                fail[u as usize] = next[fail[v] as usize][c];
+                order.push(u);
+            }
+        }
+        oi += 1;
+    }
+
+    let mut wraw: Vec<Option<u32>> = vec![None; nw];
+    let mut wbad: Vec<bool> = vec![false; nw];
+    let mut esite: Vec<Option<u64>> = vec![None; ne];
+    let mut ebad: Vec<bool> = vec![false; ne];
+    let mut state = 0i32;
+    for (i, &b) in img.iter().enumerate() {
+        if (i & 0x3FFFF) == 0 {
+            progress.tick(i as u64, "struct witnesses");
+        }
+        state = next[state as usize][b as usize];
+        let mut t = term[state as usize];
+        while t >= 0 {
+            let ti = t as usize;
+            let al = alen[ti];
+            let ao = aoff[ti];
+            let end = i + 1;
+            if al > 0 && end >= al {
+                let apos = end - al;
+                if apos >= ao {
+                    let cand = apos - ao;
+                    if ti < nw {
+                        let r = &K_WIT_ROWS[ti];
+                        let plen = r.len as usize;
+                        if !wbad[ti] && cand + plen <= img.len() {
+                            let off = r.off as usize;
+                            if masked_eq(
+                                &img[cand..cand + plen],
+                                &K_WIT_BYTES[off..off + plen],
+                                &K_WIT_MASK[off..off + plen],
+                            ) {
+                                match decode_witness_disp(img, cand) {
+                                    Some(v) => {
+                                        if let Some(prev) = wraw[ti] {
+                                            if prev != v {
+                                                wbad[ti] = true;
+                                                wraw[ti] = None;
+                                            }
+                                        } else {
+                                            wraw[ti] = Some(v);
+                                        }
+                                    }
+                                    None => {
+                                        wbad[ti] = true;
+                                        wraw[ti] = None;
+                                    }
+                                }
+                            }
+                        }
+                    } else if !ebad[ti - nw] {
+                        let j = ti - nw;
+                        let r = &K_ENC_ROWS[j];
+                        let plen = r.len as usize;
+                        if cand + plen <= img.len() {
+                            let off = r.off as usize;
+                            if masked_eq(
+                                &img[cand..cand + plen],
+                                &K_ENC_BYTES[off..off + plen],
+                                &K_ENC_MASK[off..off + plen],
+                            ) {
+                                if esite[j].is_none() {
+                                    esite[j] = Some(cand as u64);
+                                } else {
+                                    ebad[j] = true;
+                                    esite[j] = None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            t = term_next[ti];
+        }
+    }
+    progress.finish(img.len() as u64, "struct witnesses");
+
+    let mut locals: Vec<Option<i64>> = vec![None; nw];
+    for i in 0..nw {
+        let r = &K_WIT_ROWS[i];
+        let mut base: Option<i64> = None;
+        if r.kind == 0 {
+            base = Some(0);
+        } else if r.kind == 1 {
+            base = wraw[i].map(|v| v as i64);
+        }
+        locals[i] = base;
+    }
+    for _ in 0..nw {
+        let mut changed = false;
+        for i in 0..nw {
+            if locals[i].is_some() {
+                continue;
+            }
+            let r = &K_WIT_ROWS[i];
+            let v = if r.kind == 2 {
+                match (
+                    wraw[i],
+                    if r.parent >= 0 { locals[r.parent as usize] } else { None },
+                ) {
+                    (Some(uv), Some(pl)) => Some(uv as i64 - pl),
+                    _ => None,
+                }
+            } else if r.kind == 3 {
+                if r.parent >= 0 {
+                    locals[r.parent as usize].map(|b| b + r.delta as i64)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(x) = v {
+                if x >= 0 {
+                    locals[i] = Some(x);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut enc_by_tok: Vec<Option<u8>> = vec![None; nw];
+    for j in 0..ne {
+        if ebad[j] {
+            continue;
+        }
+        if let Some(site) = esite[j] {
+            let r = &K_ENC_ROWS[j];
+            if let Some(m) = classify_enc_at(img, site, r) {
+                enc_by_tok[r.tok as usize] = Some(m);
+            }
+        }
+    }
+    let (body, fsub, esub) = substitute_structs(&locals, &enc_by_tok);
+    StructRes {
+        body,
+        fields_ok: fsub,
+        fields_total: nw,
+        enc_ok: esub,
+        enc_total: ne,
+    }
+}
+
 fn write_outputs(
     out_dir: &str,
     names: &[String],
@@ -1302,6 +1925,7 @@ fn write_outputs(
     lay_val: &[u64],
     version: &str,
     elapsed_s: f64,
+    struct_body: &str,
 ) -> std::io::Result<()> {
     fs::create_dir_all(out_dir)?;
 
@@ -1379,37 +2003,28 @@ fn write_outputs(
         width = width.max(a.name.len());
     }
 
-    let mut h = String::new();
-    let banner_link = K_HPP_BANNER.split(" | ").nth(1).unwrap_or("");
-    let banner_total = resolved + lay_resolved;
-    h.push_str(&format!(
-        "// Orion Dumper - {} - {} (+{} aliases) - {:.2}s | {}\n",
-        version,
-        banner_total,
-        K_HPP_ALIASES.len(),
-        elapsed_s,
-        banner_link
-    ));
-    h.push_str("#pragma once\n#include <cstdint>\n#include <windows.h>\n\n");
-    h.push_str("namespace Orion\n{\n");
-    h.push_str("    inline const std::uintptr_t ModuleBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));\n\n");
-    h.push_str("    inline std::uintptr_t Address(std::uintptr_t Rva) noexcept\n    {\n        return ModuleBase + Rva;\n    }\n\n");
+    let mut body = String::new();
+    body.push_str("#pragma once\n#include <cstdint>\n#include <windows.h>\n\n");
+    body.push_str("namespace Orion\n{\n");
+    body.push_str("    inline const std::uintptr_t ModuleBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));\n\n");
+    body.push_str("    inline std::uintptr_t Address(std::uintptr_t Rva) noexcept\n    {\n        return ModuleBase + Rva;\n    }\n\n");
     let mut last_ns = String::new();
     let mut have_ns = false;
     let mut ind = String::new();
     let mut written = 0usize;
+    let mut alias_written = 0usize;
     for &qual in K_HPP_QUALS {
         let ns = ns_of(qual);
         let member = last_seg(qual);
         if !have_ns || ns != last_ns {
             if have_ns {
                 if !last_ns.is_empty() {
-                    h.push_str("    }\n");
+                    body.push_str("    }\n");
                 }
-                h.push('\n');
+                body.push('\n');
             }
             if !ns.is_empty() {
-                h.push_str(&format!("    namespace {}\n    {{\n", ns));
+                body.push_str(&format!("    namespace {}\n    {{\n", ns));
                 ind = "        ".to_string();
             } else {
                 ind = "    ".to_string();
@@ -1419,7 +2034,7 @@ fn write_outputs(
         }
         let v = value_by_qual.get(qual).copied().unwrap_or(0);
         let pad = " ".repeat(width.saturating_sub(member.len()));
-        h.push_str(&format!(
+        body.push_str(&format!(
             "{}inline constexpr std::uintptr_t {}{} = 0x{:X};\n",
             ind, member, pad, v
         ));
@@ -1429,20 +2044,77 @@ fn write_outputs(
                 continue;
             }
             let apad = " ".repeat(width.saturating_sub(a.name.len()));
-            h.push_str(&format!(
+            body.push_str(&format!(
                 "{}inline constexpr std::uintptr_t {}{} = {}; // alias\n",
                 ind, a.name, apad, member
             ));
+            alias_written += 1;
         }
     }
     if have_ns && !last_ns.is_empty() {
-        h.push_str("    }\n");
+        body.push_str("    }\n");
     }
-    h.push_str("}\n");
+    body.push_str("}\n");
+    let banner = format!(
+        "// Orion Dumper - {} - {} (+{} aliases) - {:.2}s | {}\n",
+        version,
+        value_by_qual.len(),
+        alias_written,
+        elapsed_s,
+        K_HPP_LINK
+    );
+    let mut h = String::with_capacity(banner.len() + 64 + body.len());
+    h.push_str(&banner);
+    h.push_str(&body);
     fs::write(Path::new(out_dir).join("offsets.hpp"), h)?;
 
-    let _ = (written, resolved, confirmed, lay_resolved);
+    let (struct_count, field_count, enc_count) = struct_stats(struct_body);
+    let struct_banner = format!(
+        "// Orion Dumper - {} - {} offsets ({} structs) - {}/{} enc - {:.2}s | {}\n",
+        version,
+        field_count,
+        struct_count,
+        enc_count,
+        enc_count,
+        elapsed_s,
+        K_HPP_LINK
+    );
+    let mut s = String::new();
+    s.push_str(&struct_banner);
+    s.push('\n');
+    s.push_str(struct_body);
+    fs::write(Path::new(out_dir).join("structs.hpp"), s)?;
+
+    let _ = (written, resolved, confirmed, lay_resolved, struct_count);
     Ok(())
+}
+
+fn struct_stats(body: &str) -> (usize, usize, usize) {
+    let mut structs = 0usize;
+    let mut fields = 0usize;
+    let mut encs = 0usize;
+    for line in body.lines() {
+        if line.starts_with("struct ") && line.ends_with('{') {
+            structs += 1;
+        }
+        if let Some(rest) = line.strip_prefix("#define ") {
+            if rest.split_whitespace().next().is_some_and(|n| n.ends_with("_ENC")) {
+                encs += 1;
+            }
+        }
+        if let Some(pos) = line.find("// +0x") {
+            let decl = line[..pos].trim();
+            if decl.is_empty() || decl.starts_with('}') {
+                continue;
+            }
+            if decl == "CommonHeader;" {
+                fields += 3;
+            } else {
+                fields += 1;
+            }
+        }
+    }
+    (structs, fields, encs)
 }
 
 fn json_escape(s: &str) -> String {
@@ -1487,7 +2159,7 @@ fn usage(prog: &str) {
     eprintln!("  -h, --help             show this help");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("writes <outDir>\\<build>\\orion.json and <outDir>\\<build>\\offsets.hpp");
+    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp and structs.hpp");
 }
 
 fn main() {
@@ -1657,12 +2329,18 @@ fn main() {
         .zip(mscan.l_conf.iter())
         .filter(|(v, c)| v.is_some() && !**c)
         .count();
+    let mut sp = Progress::new(d.img.len() as u64, progress_on);
+    let struct_res = resolve_structs(&d, &mut sp);
     st.done(&format!(
-        "rva recipes {}/{}  layout recipes {}/{}",
+        "rva recipes {}/{}  layout recipes {}/{}  fields {}/{}  enc {}/{}",
         sig_r_hits,
         K_SIG_ROWS.len(),
         sig_l_hits,
-        K_LAY_SIG_ROWS.len()
+        K_LAY_SIG_ROWS.len(),
+        struct_res.fields_ok,
+        struct_res.fields_total,
+        struct_res.enc_ok,
+        struct_res.enc_total
     ));
 
     let st = Stage::begin(8, STAGES, "Resolving targets (waves A-F + chains)");
@@ -1931,13 +2609,19 @@ fn main() {
         &lay_val,
         &version,
         elapsed_s,
+        &struct_res.body,
     ) {
         fail(&format!("cannot write outputs: {}", e));
     }
+    let (struct_count, field_count, enc_count) = struct_stats(&struct_res.body);
     st.done(&format!(
-        "orion.json ({}) + offsets.hpp ({}) -> {}",
+        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) -> {}",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
+        struct_count,
+        field_count,
+        enc_count,
+        enc_count,
         out_dir
     ));
 
