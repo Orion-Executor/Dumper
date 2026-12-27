@@ -2179,6 +2179,8 @@ fn write_outputs(
     version: &str,
     elapsed_s: f64,
     struct_body: &str,
+    enc_ok: usize,
+    enc_total: usize,
     fflags: &[(String, u64)],
     img: &[u8],
     exe_path: &Path,
@@ -2321,19 +2323,31 @@ fn write_outputs(
     h.push_str(&body);
     fs::write(Path::new(out_dir).join("offsets.hpp"), h)?;
 
-    let (struct_count, field_count, enc_count) = struct_stats(struct_body);
+    let (struct_count, field_count, _enc_count) = struct_stats(struct_body);
+    let (enc_body, structs_body) = split_enc_macros(struct_body);
+    let enc_banner = hpp_banner(
+        version,
+        &format!("{}/{} encryptions", enc_ok, enc_total),
+        elapsed_s,
+    );
+    let mut e = String::new();
+    e.push_str(&enc_banner);
+    e.push_str("#pragma once\n\n");
+    e.push_str(&enc_body);
+    fs::write(Path::new(out_dir).join("encryptions.hpp"), e)?;
     let struct_banner = hpp_banner(
         version,
-        &format!(
-            "{} offsets ({} structs) - {}/{} enc",
-            field_count, struct_count, enc_count, enc_count
-        ),
+        &format!("{} offsets ({} structs)", field_count, struct_count),
         elapsed_s,
     );
     let mut s = String::new();
     s.push_str(&struct_banner);
     s.push('\n');
-    s.push_str(struct_body);
+    s.push_str(&structs_body.replacen(
+        "#include <cstddef>\n",
+        "#include <cstddef>\n#include \"encryptions.hpp\"\n",
+        1,
+    ));
     fs::write(Path::new(out_dir).join("structs.hpp"), s)?;
 
     let mut registry_rva = 0u64;
@@ -2398,6 +2412,37 @@ fn write_outputs(
 
     let _ = (written, resolved, confirmed, lay_resolved, struct_count);
     Ok(info)
+}
+
+fn split_enc_macros(body: &str) -> (String, String) {
+    let mut enc = String::new();
+    let mut rest = String::with_capacity(body.len());
+    let mut skip_blank = false;
+    for line in body.lines() {
+        if line.trim() == "// field encoders" {
+            skip_blank = true;
+            continue;
+        }
+        if let Some(define) = line.strip_prefix("#define ") {
+            if define
+                .split_whitespace()
+                .next()
+                .is_some_and(|name| name.ends_with("_ENC"))
+            {
+                enc.push_str(line);
+                enc.push('\n');
+                skip_blank = true;
+                continue;
+            }
+        }
+        if skip_blank && line.trim().is_empty() {
+            continue;
+        }
+        skip_blank = false;
+        rest.push_str(line);
+        rest.push('\n');
+    }
+    (enc, rest)
 }
 
 fn struct_stats(body: &str) -> (usize, usize, usize) {
@@ -2470,8 +2515,8 @@ fn usage(prog: &str) {
     eprintln!("  -h, --help    show this help");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, structs.hpp,");
-    eprintln!("       fflags.hpp, hyperion.hpp and payload.bin");
+    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, encryptions.hpp,");
+    eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp and payload.bin");
 }
 
 fn print_header(
@@ -3046,6 +3091,8 @@ fn main() {
         &version,
         elapsed_s,
         &struct_res.body,
+        struct_res.enc_ok,
+        struct_res.enc_total,
         &fflags,
         &d.img,
         exe_path,
@@ -3053,15 +3100,15 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(&format!("cannot write outputs: {}", e)),
     };
-    let (struct_count, field_count, enc_count) = struct_stats(&struct_res.body);
+    let (struct_count, field_count, _enc_count) = struct_stats(&struct_res.body);
     st.done(&format!(
-        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({}) -> {}",
+        "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({}) -> {}",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
+        struct_res.enc_ok,
+        struct_res.enc_total,
         struct_count,
         field_count,
-        enc_count,
-        enc_count,
         fflags.len(),
         hyperion_info.services,
         hyperion_info.imports,
