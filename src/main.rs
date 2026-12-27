@@ -5,6 +5,7 @@ mod orion_data;
 mod orion_signatures;
 mod orion_structs;
 mod hyperion;
+mod integrity;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use orion_data::*;
@@ -2510,13 +2511,15 @@ fn pause_if_standalone() {}
 fn usage(prog: &str) {
     eprintln!("orion_dumper - offline Orion offset resolver");
     eprintln!();
-    eprintln!("usage: {} <decrypted.exe> [outDir]", prog);
+    eprintln!("usage: {} <decrypted.exe> [outDir] [--no-stock]", prog);
     eprintln!();
     eprintln!("  -h, --help    show this help");
+    eprintln!("  --no-stock    skip integrity patch recovery from a stock loader");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
     eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, encryptions.hpp,");
-    eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp and payload.bin");
+    eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp, payload.bin,");
+    eprintln!("       patches_dump.hpp and patches_dump.txt");
 }
 
 fn print_header(
@@ -2642,10 +2645,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().map(String::as_str).unwrap_or("orion_dumper");
     let mut pos: Vec<&String> = Vec::new();
+    let mut no_stock = false;
     for a in args.iter().skip(1) {
         if a == "-h" || a == "--help" {
             usage(prog);
             std::process::exit(0);
+        }
+        if a == "--no-stock" {
+            no_stock = true;
+            continue;
         }
         if a.starts_with('-') {
             eprintln!("unknown option: {}", a);
@@ -3100,9 +3108,27 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(&format!("cannot write outputs: {}", e)),
     };
+    let integrity_info = match integrity::write_outputs(
+        integrity::RunConfig {
+            out_dir: Path::new(out_dir),
+            input: exe_path,
+            version: &version,
+            elapsed: elapsed_s,
+            link: K_HPP_LINK,
+            no_stock,
+            banner: true,
+        },
+        |_| {},
+    ) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("  {} skipped integrity patches: {}", styled("warn", YELLOW), e);
+            None
+        }
+    };
     let (struct_count, field_count, _enc_count) = struct_stats(&struct_res.body);
-    st.done(&format!(
-        "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({}) -> {}",
+    let mut done_line = format!(
+        "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({})",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
         struct_res.enc_ok,
@@ -3113,8 +3139,12 @@ fn main() {
         hyperion_info.services,
         hyperion_info.imports,
         fmt_bytes(hyperion_info.payload_size),
-        out_dir
-    ));
+    );
+    if let Some(info) = &integrity_info {
+        done_line.push_str(&format!(" + patches_dump.hpp ({} patches)", info.total));
+    }
+    done_line.push_str(&format!(" -> {}", out_dir));
+    st.done(&done_line);
     print_hyperion_info(&hyperion_info);
 
     let mut resolved = 0usize;
