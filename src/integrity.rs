@@ -84,6 +84,7 @@ pub struct IntegrityInfo {
     pub recovered: usize,
     pub payload_size: usize,
     pub origin: String,
+    pub categories: Vec<(&'static str, usize)>,
 }
 
 pub struct RunConfig<'a> {
@@ -801,50 +802,14 @@ fn build_header(s: &ScanSets) -> String {
     os
 }
 
-fn build_report(
-    input: &Path,
-    origin: &str,
-    base_rva: u32,
-    s: &ScanSets,
-    stock_path: Option<&Path>,
-    recovered: usize,
-) -> String {
-    let mut os = String::new();
-    os.push_str("Orion Integrity Patches\n");
-    os.push_str("=======================\n");
-    os.push_str(&format!("Input: {}\n", to_utf8(input)));
-    os.push_str(&format!(
-        "Payload: {} (base RVA {})\n",
-        origin,
-        hex_rva(base_rva)
-    ));
-    if let Some(p) = stock_path {
-        os.push_str(&format!(
-            "Stock recovery: {} (+{})\n",
-            to_utf8(p),
-            recovered
-        ));
-    }
-    os.push_str(&format!("Total patches: {}\n\n", s.total()));
-    for (name, count) in s.category_rows() {
-        os.push_str(&format!("[{}] {}\n", name, count));
-    }
-    os
-}
-
 pub fn write_artifacts(
     out_dir: &Path,
-    input: &Path,
     version: &str,
     elapsed: f64,
     link: &str,
     banner: bool,
-    payload: &Payload,
     result: &ScanSets,
-    _stock_path: Option<&Path>,
-    _recovered: usize,
 ) -> Result<PathBuf, String> {
-    let _ = (input, payload);
     let body = build_header(result);
     let header = if banner {
         format!(
@@ -880,24 +845,21 @@ pub fn write_outputs<F: FnMut(&str)>(
         "[+] Embedded dump scan: {} patches",
         result.total()
     ));
-    let (stock_path, recovered) =
+    let (_, recovered) =
         recover_stock(cfg.input, &mut result, cfg.no_stock, &mut log);
     write_artifacts(
         cfg.out_dir,
-        cfg.input,
         cfg.version,
         cfg.elapsed,
         cfg.link,
         cfg.banner,
-        &payload,
         &result,
-        stock_path.as_deref(),
-        recovered,
     )?;
     Ok(IntegrityInfo {
         total: result.total(),
         recovered,
         payload_size: payload.bytes.len(),
         origin: payload.origin,
+        categories: result.category_rows(),
     })
 }
