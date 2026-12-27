@@ -166,10 +166,36 @@ fn prologue_similarity(img: &[u8], fn_start: u64, pat: &[u8]) -> (i32, i32) {
     (s, f)
 }
 
-fn table_candidate_valid(d: &Dumper, qual: &str, v: u64) -> bool {
-    if !d.is_function_entry(v) {
-        return false;
+fn table_entry_rva(img: &[u8], table_start: u64, index: usize) -> Option<u64> {
+    let pos = table_start as usize + index * 5;
+    if pos + 5 > img.len() {
+        return None;
     }
+    Some(u32::from_le_bytes([img[pos], img[pos + 1], img[pos + 2], img[pos + 3]]) as u64)
+}
+
+fn table_find_index(img: &[u8], table_start: u64, table_count: usize, value: u64) -> Option<usize> {
+    let mut lo = 0usize;
+    let mut hi = table_count;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let v = table_entry_rva(img, table_start, mid)?;
+        if v < value {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if let Some(v) = table_entry_rva(img, table_start, lo) {
+        if v == value {
+            return Some(lo);
+        }
+    }
+    None
+}
+
+fn table_prologue_ratio(d: &Dumper, qual: &str, v: u64) -> (i32, i32, i32) {
+    let mut best = (0i32, 0i32, 0i32);
     for row in K_SIG_ROWS {
         if row.qual != qual || row.kind != 0 || row.len == 0 {
             continue;
@@ -179,12 +205,59 @@ fn table_candidate_valid(d: &Dumper, qual: &str, v: u64) -> bool {
         if off + len > K_SIG_BYTES.len() {
             continue;
         }
-        let (score, full, max_score, npat) = prologue_stats(&d.img, v, &K_SIG_BYTES[off..off + len]);
-        if max_score > 0 && npat >= 2 && full >= 2 && score * 100 >= max_score * 80 {
-            return true;
+        let (score, full, max_score, npat) =
+            prologue_stats(&d.img, v, &K_SIG_BYTES[off..off + len]);
+        if max_score <= 0 || npat < 2 {
+            continue;
+        }
+        let key = (
+            (score as i64 * 1000 / max_score as i64) as i32,
+            full,
+            score,
+        );
+        if key.0 > best.0 || (key.0 == best.0 && key.1 > best.1) {
+            best = key;
         }
     }
-    false
+    best
+}
+
+fn table_candidate_valid(d: &Dumper, qual: &str, v: u64) -> bool {
+    let (ratio, full, _) = table_prologue_ratio(d, qual, v);
+    ratio >= 800 && full >= 2
+}
+
+fn table_resolve_candidate(
+    d: &Dumper,
+    qual: &str,
+    table_start: u64,
+    table_count: usize,
+    index: usize,
+    deltas: &[i64],
+) -> Option<u64> {
+    let mut best: Option<(i32, i32, i32, i32, u64)> = None;
+    for &delta in deltas {
+        let j = index as i64 + delta;
+        if j < 0 || j as usize >= table_count {
+            continue;
+        }
+        let v = match table_entry_rva(&d.img, table_start, j as usize) {
+            Some(x) if x >= d.code_lo && x < d.code_hi => x,
+            _ => continue,
+        };
+        let (ratio, full, score) = table_prologue_ratio(d, qual, v);
+        let score_key = ratio + if delta == 0 { 1 } else { 0 };
+        let key = (score_key, full, score);
+        if best.map(|(br, bf, bs, _, _)| key > (br, bf, bs)).unwrap_or(true) {
+            best = Some((score_key, full, score, ratio, v));
+        }
+    }
+    let (_, full, _, ratio, v) = best?;
+    if ratio >= 800 && full >= 2 {
+        Some(v)
+    } else {
+        None
+    }
 }
 
 fn mem_rank(base: Register) -> i32 {
@@ -1124,6 +1197,252 @@ fn walk_path(d: &Dumper, fn_rva: u64, r: &ChainRow) -> u64 {
         }
     }
     cur
+}
+
+fn collect_relations(d: &Dumper, fn_rva: u64) -> (Vec<u64>, Vec<u64>) {
+    let (b, e) = match d.function_range(fn_rva) {
+        Some(x) => x,
+        None => {
+            let sz = d.function_size(fn_rva, 0x60000);
+            if sz == 0 {
+                return (Vec::new(), Vec::new());
+            }
+            (fn_rva, fn_rva + sz)
+        }
+    };
+    if e <= b || b as usize >= d.img.len() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut calls = Vec::new();
+    let mut refs = Vec::new();
+    let mut cur = b;
+    let end = e.min(d.img.len() as u64);
+    while cur < end {
+        let ins = match decode_at(&d.img, cur) {
+            Some(i) => i,
+            None => {
+                cur += 1;
+                continue;
+            }
+        };
+        if ins.mnemonic() == Mnemonic::Call {
+            let t = d.call_target(cur);
+            if t != 0 {
+                calls.push(t);
+            }
+        }
+        for k in 0..ins.op_count() {
+            if ins.op_kind(k) == OpKind::Memory && ins.memory_base() == Register::RIP {
+                refs.push(ins.memory_displacement64());
+                break;
+            }
+        }
+        let len = ins.len();
+        cur += if len > 0 { len as u64 } else { 1 };
+    }
+    (calls, refs)
+}
+
+fn qual_namespace(qual: &str) -> (&str, &str) {
+    match qual.rsplit_once("::") {
+        Some((ns, id)) => (ns, id),
+        None => ("", qual),
+    }
+}
+
+fn family_cue(
+    qual: &str,
+    target: u64,
+    names: &[String],
+    slots: &[Slot],
+    data_target: bool,
+) -> i32 {
+    if !data_target {
+        return 0;
+    }
+    let (ns, id) = qual_namespace(qual);
+    let idb = id.as_bytes();
+    let mut score = 0i32;
+    let mut hits = 0i32;
+    for (i, nm) in names.iter().enumerate() {
+        if nm == qual || slots[i].rva == 0 {
+            continue;
+        }
+        let (ns2, id2) = qual_namespace(nm);
+        if ns2 != ns {
+            continue;
+        }
+        let id2b = id2.as_bytes();
+        let common = idb
+            .iter()
+            .zip(id2b.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common < 4 {
+            continue;
+        }
+        let dist = target.abs_diff(slots[i].rva);
+        if dist <= 0x800 {
+            hits += 1;
+            score += (28 - (dist / 32).min(24) as i32).max(4);
+        }
+    }
+    if hits > 1 {
+        score += 8;
+    }
+    score.min(80)
+}
+
+fn qual_prologue_cue(d: &Dumper, qual: &str, target: u64) -> i32 {
+    let mut best = 0i32;
+    let t = target as usize;
+    if t >= d.img.len() {
+        return 0;
+    }
+    for row in K_SIG_ROWS {
+        if row.qual != qual || row.kind != 0 || row.len == 0 {
+            continue;
+        }
+        let off = row.off as usize;
+        let len = row.len as usize;
+        if off + len > K_SIG_BYTES.len() {
+            continue;
+        }
+        let (score, full, max_score, npat) =
+            prologue_stats(&d.img, target, &K_SIG_BYTES[off..off + len]);
+        if max_score <= 0 || npat < 2 {
+            continue;
+        }
+        if full >= 2 && score * 100 >= max_score * 80 {
+            best = best.max(48);
+        } else if score * 100 >= max_score * 62 {
+            best = best.max(18);
+        }
+    }
+    best
+}
+
+#[derive(Clone)]
+struct ChainCand {
+    node: u64,
+    score: i32,
+    cost: i32,
+}
+
+fn graph_cue(
+    d: &Dumper,
+    qual: &str,
+    kind: ChainKind,
+    target: u64,
+    names: &[String],
+    slots: &[Slot],
+) -> i32 {
+    let mut sc = 0i32;
+    match kind {
+        ChainKind::Call => {
+            if d.is_function_entry(target) {
+                sc += 12;
+            } else if target >= d.code_lo && target < d.code_hi {
+                sc += 3;
+            } else {
+                return -1000;
+            }
+            sc += qual_prologue_cue(d, qual, target);
+        }
+        ChainKind::Ref => {
+            let in_code = target >= d.code_lo && target < d.code_hi;
+            if !in_code && target as usize > 0 && target as usize <= d.img.len() {
+                sc += 6;
+            }
+            sc += family_cue(qual, target, names, slots, !in_code);
+        }
+    }
+    for (i, nm) in names.iter().enumerate() {
+        if nm != qual && slots[i].rva == target {
+            sc += 10;
+            break;
+        }
+    }
+    sc
+}
+
+fn walk_chain_graph(
+    d: &Dumper,
+    anchor: u64,
+    r: &ChainRow,
+    names: &[String],
+    slots: &[Slot],
+) -> u64 {
+    if r.count == 0 || anchor == 0 {
+        return 0;
+    }
+    let steps = &K_CHAIN_STEPS[r.first as usize..r.first as usize + r.count as usize];
+    let mut beam: Vec<ChainCand> = vec![ChainCand {
+        node: anchor,
+        score: 0,
+        cost: 0,
+    }];
+    for (si, s) in steps.iter().enumerate() {
+        let mut next: Vec<ChainCand> = Vec::new();
+        let last = si + 1 == steps.len();
+        for cand in &beam {
+            let (calls, refs) = collect_relations(d, cand.node);
+            let edges = match s.kind {
+                ChainKind::Call => &calls,
+                ChainKind::Ref => &refs,
+            };
+            for (idx, &tgt) in edges.iter().enumerate() {
+                if tgt == 0 || tgt as usize >= d.img.len() {
+                    continue;
+                }
+                if s.kind == ChainKind::Call && (tgt < d.code_lo || tgt >= d.code_hi) {
+                    continue;
+                }
+                let delta = (idx as i32 - s.k as i32).abs();
+                let mut score = cand.score - delta.min(120) * 4;
+                let cost = cand.cost + delta.min(120);
+                if s.kind == ChainKind::Call {
+                    if d.is_function_entry(tgt) {
+                        score += 8;
+                    } else if tgt >= d.code_lo && tgt < d.code_hi {
+                        score += 1;
+                    }
+                } else if tgt < d.code_lo || tgt >= d.code_hi {
+                    score += 3;
+                }
+                if last {
+                    score += graph_cue(d, r.qual, s.kind, tgt, names, slots);
+                }
+                next.push(ChainCand {
+                    node: tgt,
+                    score,
+                    cost,
+                });
+            }
+        }
+        if next.is_empty() {
+            return 0;
+        }
+        next.sort_by(|a, b| b.score.cmp(&a.score).then(a.cost.cmp(&b.cost)));
+        next.dedup_by(|a, b| a.node == b.node);
+        if next.len() > 96 {
+            next.truncate(96);
+        }
+        beam = next;
+    }
+    if beam.is_empty() {
+        return 0;
+    }
+    let best = &beam[0];
+    if beam.len() >= 2 {
+        let margin = best.score - beam[1].score;
+        if best.score < 16 || (margin < 5 && best.score < 30) {
+            return 0;
+        }
+    } else if best.score < 16 {
+        return 0;
+    }
+    best.node
 }
 
 struct MultiPat {
@@ -3301,23 +3620,6 @@ fn main() {
         }
     }
     let table = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
-    let mut table_candidates: Vec<(&'static str, u64)> = Vec::new();
-    if let Some((table_start, table_count)) = table {
-        for r in K_TABLE_ROWS {
-            if r.index as usize >= table_count {
-                continue;
-            }
-            let pos = table_start as usize + r.index as usize * 5;
-            if pos + 5 > d.img.len() {
-                continue;
-            }
-            let v = u32::from_le_bytes([d.img[pos], d.img[pos + 1], d.img[pos + 2], d.img[pos + 3]]) as u64;
-            if v < code_lo || v >= code_hi {
-                continue;
-            }
-            table_candidates.push((r.qual, v));
-        }
-    }
     let mut wave_b = 0usize;
     let n_pat = K_PAT_ROWS.len();
     let mut wave_e = 0usize;
@@ -3381,12 +3683,52 @@ fn main() {
         slots[at].confirmed = false;
         sig_r_ok += 1;
     }
-    for &(qual, v) in &table_candidates {
-        let at = by_qual[qual];
-        if slots[at].rva != 0 {
-            continue;
+    if let Some((table_start, table_count)) = table {
+        let mut deltas: Vec<i64> = vec![0];
+        for r in K_TABLE_ROWS {
+            let at = match by_qual.get(r.qual) {
+                Some(&i) => i,
+                None => continue,
+            };
+            if slots[at].rva == 0 {
+                continue;
+            }
+            if let Some(ai) = table_find_index(&d.img, table_start, table_count, slots[at].rva) {
+                let dl = ai as i64 - r.index as i64;
+                if !deltas.contains(&dl) {
+                    deltas.push(dl);
+                }
+            }
         }
-        if table_candidate_valid(&d, qual, v) {
+        for r in K_TABLE_ROWS {
+            let at = match by_qual.get(r.qual) {
+                Some(&i) => i,
+                None => continue,
+            };
+            if slots[at].rva != 0 || r.index as usize >= table_count {
+                continue;
+            }
+            let v = match table_resolve_candidate(
+                &d,
+                r.qual,
+                table_start,
+                table_count,
+                r.index as usize,
+                &deltas,
+            ) {
+                Some(x) => x,
+                None => {
+                    if let Some(x) = table_entry_rva(&d.img, table_start, r.index as usize) {
+                        if x >= code_lo && x < code_hi {
+                            x
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+            };
             slots[at].rva = v;
             slots[at].refs = 1;
             slots[at].distinct = 1;
@@ -3495,7 +3837,18 @@ fn main() {
                     _ => continue,
                 }
             };
-            let target = walk_path(&d, fn_rva, r);
+            let mut target = walk_path(&d, fn_rva, r);
+            if target != 0 && r.count > 0 {
+                let last = &K_CHAIN_STEPS[r.first as usize + r.count as usize - 1];
+                if last.kind == ChainKind::Call
+                    && (target < d.code_lo || target >= d.code_hi)
+                {
+                    target = 0;
+                }
+            }
+            if target == 0 {
+                target = walk_chain_graph(&d, fn_rva, r, &names, &slots);
+            }
             if target == 0 {
                 continue;
             }
