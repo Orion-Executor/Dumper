@@ -257,15 +257,17 @@ struct Stage {
 
 impl Stage {
     fn begin(num: usize, total: usize, title: &'static str) -> Self {
+        Self::begin_at(num, total, title, Instant::now())
+    }
+
+    fn begin_at(num: usize, total: usize, title: &'static str, start: Instant) -> Self {
         println!();
         println!(
             "  {}  {}",
             styled(&format!("[{}/{}]", num, total), CYAN),
             styled(title, BOLD)
         );
-        Stage {
-            start: Instant::now(),
-        }
+        Stage { start }
     }
 
     fn elapsed(&self) -> f64 {
@@ -1414,7 +1416,7 @@ fn build_function_table(img: &[u8], pdata_lo: u64, pdata_hi: u64, code_lo: u64, 
     merged
 }
 
-fn version_tag(exe_path: &Path) -> String {
+fn version_tag(exe_path: &Path, img: &[u8]) -> String {
     let name = exe_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let bytes = name.as_bytes();
     let mut i = 0usize;
@@ -1430,6 +1432,10 @@ fn version_tag(exe_path: &Path) -> String {
         } else {
             i += 1;
         }
+    }
+    let build = hyperion::extract_client_build(img);
+    if build != "0.0.0.0" {
+        return build;
     }
     "unknown".to_string()
 }
@@ -2468,7 +2474,14 @@ fn usage(prog: &str) {
     eprintln!("       fflags.hpp, hyperion.hpp and payload.bin");
 }
 
-fn print_header(exe_path: &Path, out_dir: &str, version: &str, rva_count: usize, lay_count: usize) {
+fn print_header(
+    exe_path: &Path,
+    out_dir: &str,
+    version: &str,
+    client_build: &str,
+    rva_count: usize,
+    lay_count: usize,
+) {
     let total = rva_count + lay_count;
     println!();
     if ansi_enabled() {
@@ -2509,6 +2522,13 @@ fn print_header(exe_path: &Path, out_dir: &str, version: &str, rva_count: usize,
         styled(&format!("{:<7}", "build"), DIM),
         styled(version, CYAN)
     );
+    if !client_build.is_empty() && client_build != "0.0.0.0" && client_build != version {
+        println!(
+            "  {} {}",
+            styled(&format!("{:<7}", "client"), DIM),
+            styled(client_build, CYAN)
+        );
+    }
     println!(
         "  {} {}",
         styled(&format!("{:<7}", "image"), DIM),
@@ -2599,7 +2619,14 @@ fn main() {
         std::process::exit(1);
     };
     let exe_path = Path::new(pos[0]);
-    let version = version_tag(exe_path);
+    let wall = Instant::now();
+    let stage1_start = wall;
+    let img = match load_image(exe_path) {
+        Ok(v) => v,
+        Err(e) => fail(&e),
+    };
+    let client_build = hyperion::extract_client_build(&img);
+    let version = version_tag(exe_path, &img);
     let default_out;
     let base_out = if pos.len() >= 2 {
         pos[1].as_str()
@@ -2611,17 +2638,19 @@ fn main() {
     let out_dir_owned = Path::new(base_out).join(&version).to_string_lossy().into_owned();
     let out_dir = out_dir_owned.as_str();
     let progress_on = io::stdout().is_terminal();
-    let wall = Instant::now();
     const STAGES: usize = 9;
 
     let rva_total = K_STR_ROWS.len() + K_TABLE_ROWS.len() + K_CHAIN_ROWS.len() + K_PAT_ROWS.len();
-    print_header(exe_path, out_dir, &version, rva_total, K_LAY_ROWS.len());
+    print_header(
+        exe_path,
+        out_dir,
+        &version,
+        &client_build,
+        rva_total,
+        K_LAY_ROWS.len(),
+    );
 
-    let st = Stage::begin(1, STAGES, "Loading image & parsing PE sections");
-    let img = match load_image(exe_path) {
-        Ok(v) => v,
-        Err(e) => fail(&e),
-    };
+    let st = Stage::begin_at(1, STAGES, "Loading image & parsing PE sections", stage1_start);
     let b = match parse_section_bounds(&img) {
         Some(v) => v,
         None => fail("could not locate a valid .text section in the image"),

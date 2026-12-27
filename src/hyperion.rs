@@ -230,7 +230,7 @@ fn read_i32_at(b: &[u8], off: usize) -> i32 {
     }
 }
 
-fn extract_client_build(b: &[u8]) -> String {
+pub(crate) fn extract_client_build(b: &[u8]) -> String {
     let lit = "FileVersion".encode_utf16().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let mut pos = 0usize;
     while let Some(rel) = memmem::find(&b[pos..], &lit) {
