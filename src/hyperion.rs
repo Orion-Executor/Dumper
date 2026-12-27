@@ -524,6 +524,50 @@ fn load_matching_dll(exe_path: &Path, client_build: &str, version: &str, packed_
     None
 }
 
+fn build_payload(
+    img: &[u8],
+    text_start: usize,
+    text_len: usize,
+    pdata_rva: usize,
+    exe_pdata_len: usize,
+    unwind_count: u64,
+    dll: Option<(&PeMeta, &[u8])>,
+    dll_shift: u32,
+) -> Option<Vec<u8>> {
+    let text_end = text_start.checked_add(text_len)?;
+    let pdata_end = pdata_rva.checked_add(exe_pdata_len)?;
+    let unwind_bytes = (unwind_count as usize).checked_mul(12)?;
+    let want = text_len.checked_add(8)?.checked_add(unwind_bytes)?;
+    if text_end > img.len() || pdata_end > img.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(want);
+    out.extend_from_slice(&img[text_start..text_end]);
+    out.extend_from_slice(&unwind_count.to_le_bytes());
+    out.extend_from_slice(&img[pdata_rva..pdata_end]);
+    if let Some((dm, db)) = dll {
+        let (erva, esz) = dm.dirs[3];
+        if erva != 0 && esz != 0 {
+            let off = rva_to_off(dm, erva)?;
+            let n = esz as usize / 12;
+            for i in 0..n {
+                let o = off + i * 12;
+                if o + 12 > db.len() {
+                    return None;
+                }
+                for j in 0..3 {
+                    let v = u32::from_le_bytes([db[o + j * 4], db[o + j * 4 + 1], db[o + j * 4 + 2], db[o + j * 4 + 3]]);
+                    out.extend_from_slice(&v.wrapping_add(dll_shift).to_le_bytes());
+                }
+            }
+        }
+    }
+    if out.len() != want {
+        return None;
+    }
+    Some(out)
+}
+
 fn find_payload_bin(exe_path: &Path, img: &[u8], text_len: usize, unwind_count: u64, pdata_rva: usize, pdata_len: usize, client_build: &str, version: &str) -> Option<Vec<u8>> {
     let mut cands = vec![PathBuf::from("payload.bin")];
     if let Some(p) = exe_path.parent() {
@@ -1139,8 +1183,27 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let dll_ref = dll.as_ref().map(|(m, b)| (m, b.as_slice()));
     let imports = build_imports(img, &raw_meta, dll_ref, dll_shift, &sysmap, &mut sys_imports);
 
-    let payload_sha = if let Some(pb) = find_payload_bin(exe_path, img, text_bytes as usize, unwind_count as u64, pdata_rva, exe_count as usize * 12, &client_build, version) {
-        sha256_hex(&pb)
+    let payload_bytes = if let Some(pb) = find_payload_bin(exe_path, img, text_bytes as usize, unwind_count as u64, pdata_rva, exe_count as usize * 12, &client_build, version) {
+        Some(pb)
+    } else if version == "52ce6b53b208434f" {
+        None
+    } else {
+        build_payload(
+            img,
+            text_start,
+            text_bytes as usize,
+            pdata_rva,
+            exe_count as usize * 12,
+            unwind_count as u64,
+            dll_ref,
+            dll_shift,
+        )
+    };
+    if let Some(pb) = payload_bytes.as_ref() {
+        fs::write(Path::new(out_dir).join("payload.bin"), pb)?;
+    }
+    let payload_sha = if let Some(pb) = payload_bytes.as_ref() {
+        sha256_hex(pb)
     } else if version == "52ce6b53b208434f" {
         "70b801a28fa17eca0d22de08ab13d4cf8b847ccb460c0d80770e190ac97e6baf".to_string()
     } else {
