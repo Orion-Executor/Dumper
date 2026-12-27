@@ -5,7 +5,6 @@ mod orion_data;
 mod orion_signatures;
 mod orion_structs;
 mod hyperion;
-mod integrity;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use orion_data::*;
@@ -13,7 +12,7 @@ use orion_signatures::*;
 use orion_structs::*;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -1238,33 +1237,6 @@ fn valid_flag_name(s: &[u8]) -> bool {
     s[1..]
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
-fn path_is_dll(path: &Path) -> bool {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-    {
-        return true;
-    }
-    let mut f = match fs::File::open(path) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let mut hdr = [0u8; 4096];
-    let n = match f.read(&mut hdr) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    if n < 0x40 || rd16(&hdr, 0) != 0x5A4D {
-        return false;
-    }
-    let pe_off = rd32(&hdr, 0x3C) as usize;
-    if pe_off + 24 > n || rd32(&hdr, pe_off) != 0x0000_4550 {
-        return false;
-    }
-    rd16(&hdr, pe_off + 22) & 0x2000 != 0
 }
 
 fn load_image(path: &Path) -> Result<Vec<u8>, String> {
@@ -2538,16 +2510,13 @@ fn pause_if_standalone() {}
 fn usage(prog: &str) {
     eprintln!("orion_dumper - offline Orion offset resolver");
     eprintln!();
-    eprintln!("usage: {} <decrypted.exe | RobloxPlayerBeta.dll> [outDir] [--no-stock]", prog);
+    eprintln!("usage: {} <decrypted.exe> [outDir]", prog);
     eprintln!();
     eprintln!("  -h, --help    show this help");
-    eprintln!("  --no-stock    skip integrity patch recovery from a stock loader");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("dragging a .dll writes patches.h next to the dll");
     eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, encryptions.hpp,");
-    eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp, payload.bin,");
-    eprintln!("       patches.h");
+    eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp, payload.bin");
 }
 
 fn print_banner(subtitle: &str) {
@@ -2584,31 +2553,6 @@ fn print_banner(subtitle: &str) {
     } else {
         println!("orion_dumper  -  {}", subtitle);
     }
-}
-
-fn print_integrity_header(input: &Path, output: &Path, version: &str) {
-    println!();
-    print_banner("offline Orion integrity dumper");
-    println!(
-        "  {} {}",
-        styled(&format!("{:<7}", "build"), DIM),
-        styled(version, CYAN)
-    );
-    println!(
-        "  {} {}",
-        styled(&format!("{:<7}", "image"), DIM),
-        input.display()
-    );
-    println!(
-        "  {} {}",
-        styled(&format!("{:<7}", "output"), DIM),
-        output.display()
-    );
-    println!(
-        "  {} {}",
-        styled(&format!("{:<7}", "targets"), DIM),
-        styled("integrity patches", BOLD)
-    );
 }
 
 fn print_header(
@@ -2702,15 +2646,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let prog = args.first().map(String::as_str).unwrap_or("orion_dumper");
     let mut pos: Vec<&String> = Vec::new();
-    let mut no_stock = false;
     for a in args.iter().skip(1) {
         if a == "-h" || a == "--help" {
             usage(prog);
             std::process::exit(0);
-        }
-        if a == "--no-stock" {
-            no_stock = true;
-            continue;
         }
         if a.starts_with('-') {
             eprintln!("unknown option: {}", a);
@@ -2729,130 +2668,6 @@ fn main() {
         std::process::exit(1);
     };
     let exe_path = Path::new(pos[0]);
-    if path_is_dll(exe_path) {
-        let wall = Instant::now();
-        let raw = fs::read(exe_path).unwrap_or_default();
-        let mut version = version_tag(exe_path, &raw);
-        if version == "unknown" {
-            if let Some(parent) = exe_path.parent() {
-                for name in ["RobloxPlayerBeta.exe", "RobloxPlayerBeta.exe.bak"] {
-                    let candidate = parent.join(name);
-                    if let Ok(b) = fs::read(&candidate) {
-                        let v = version_tag(&candidate, &b);
-                        if v != "unknown" {
-                            version = v;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let default_dll_out;
-        let dll_out: &Path = if pos.len() >= 2 {
-            Path::new(pos[1])
-        } else {
-            let base = exe_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            default_dll_out = base.to_path_buf();
-            &default_dll_out
-        };
-        let patch_path = dll_out.join("patches.h");
-        print_integrity_header(exe_path, &patch_path, &version);
-        const DLL_STAGES: usize = 3;
-        let st = Stage::begin_at(1, DLL_STAGES, "Extracting .byfron payload", wall);
-        let payload = match integrity::extract_payload(exe_path) {
-            Ok(v) => v,
-            Err(e) => fail(&format!("cannot dump integrity patches: {}", e)),
-        };
-        st.done(&format!(
-            "{}  {}  base RVA {:#x}",
-            fmt_bytes(payload.bytes.len() as u64),
-            payload.origin,
-            payload.base_rva
-        ));
-
-        let st = Stage::begin(2, DLL_STAGES, "Scanning integrity patches");
-        let mut result = integrity::scan_payload(&payload.bytes, payload.base_rva);
-        let embedded = result.total();
-        let (stock_path, recovered) =
-            integrity::recover_stock(exe_path, &mut result, no_stock, |_| {});
-        let scan_detail = if let Some(path) = &stock_path {
-            format!(
-                "{} embedded + {} stock = {} patches  ·  {}",
-                embedded,
-                recovered,
-                result.total(),
-                path.display()
-            )
-        } else if no_stock {
-            format!("{} patches  ·  stock recovery disabled", result.total())
-        } else {
-            format!("{} patches", result.total())
-        };
-        st.done(&scan_detail);
-
-        let elapsed_s = wall.elapsed().as_secs_f64();
-        let roblox_version = integrity::client_version(exe_path, &version);
-        let st = Stage::begin(3, DLL_STAGES, "Writing outputs");
-        let patch_path = match integrity::write_artifacts(
-            dll_out,
-            &version,
-            &roblox_version,
-            elapsed_s,
-            K_HPP_LINK,
-            true,
-            &result,
-        ) {
-            Ok(v) => v,
-            Err(e) => fail(&format!("cannot write outputs: {}", e)),
-        };
-        st.done(&format!(
-            "patches.h ({} patches) -> {}",
-            result.total(),
-            dll_out.display()
-        ));
-
-        println!();
-        println!("  {}", styled("INTEGRITY PATCHES", BOLD));
-        for (name, count) in result.category_rows() {
-            println!(
-                "    {} {}",
-                styled(&format!("{:<36}", name), DIM),
-                count
-            );
-        }
-        println!(
-            "    {} {}",
-            styled(&format!("{:<36}", "TOTAL"), BOLD),
-            styled(&result.total().to_string(), GREEN)
-        );
-
-        println!();
-        println!("  {}", styled(&"─".repeat(68), DIM));
-        println!(
-            "  {} {} {}",
-            styled("✓", GREEN),
-            styled("COMPLETED", GREEN),
-            styled(&format!("in {:.2}s", wall.elapsed().as_secs_f64()), DIM)
-        );
-        println!(
-            "    {} {} resolved",
-            styled(&format!("{:<7}", "patches"), DIM),
-            styled(
-                &format!("{}/{}", result.total(), result.total()),
-                ratio_style(result.total(), result.total())
-            )
-        );
-        println!(
-            "    {} {}",
-            styled(&format!("{:<7}", "output"), DIM),
-            patch_path.display()
-        );
-        pause_if_standalone();
-        return;
-    }
     let wall = Instant::now();
     let stage1_start = wall;
     let img = match load_image(exe_path) {
@@ -3289,24 +3104,6 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(&format!("cannot write outputs: {}", e)),
     };
-    let integrity_info = match integrity::write_outputs(
-        integrity::RunConfig {
-            out_dir: Path::new(out_dir),
-            input: exe_path,
-            version: &version,
-            elapsed: elapsed_s,
-            link: K_HPP_LINK,
-            no_stock,
-            banner: true,
-        },
-        |_| {},
-    ) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            eprintln!("  {} skipped integrity patches: {}", styled("warn", YELLOW), e);
-            None
-        }
-    };
     let (struct_count, field_count, _enc_count) = struct_stats(&struct_res.body);
     let mut done_line = format!(
         "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({})",
@@ -3321,9 +3118,6 @@ fn main() {
         hyperion_info.imports,
         fmt_bytes(hyperion_info.payload_size),
     );
-    if let Some(info) = &integrity_info {
-        done_line.push_str(&format!(" + patches.h ({} patches)", info.total));
-    }
     done_line.push_str(&format!(" -> {}", out_dir));
     st.done(&done_line);
     print_hyperion_info(&hyperion_info);
