@@ -37,6 +37,156 @@ fn instruction_length(img: &[u8], rva: u64) -> usize {
     decode_at(img, rva).map(|i| i.len()).unwrap_or(0)
 }
 
+fn norm_alnum(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for &c in s {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn lev_ratio(a: &[u8], b: &[u8]) -> f32 {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 || m == 0 {
+        return 0.0;
+    }
+    let mut prev: Vec<u32> = (0..=m as u32).collect();
+    let mut cur: Vec<u32> = vec![0; m + 1];
+    for i in 1..=n {
+        cur[0] = i as u32;
+        let ca = a[i - 1];
+        for j in 1..=m {
+            let cost = if ca == b[j - 1] { 0 } else { 1 };
+            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let d = prev[m];
+    let mx = n.max(m) as f32;
+    1.0 - d as f32 / mx
+}
+
+fn operand_shape(ins: &Instruction, k: u32) -> u16 {
+    match ins.op_kind(k) {
+        OpKind::Register => 1,
+        OpKind::Memory => {
+            let base = ins.memory_base();
+            let bc = if base == Register::RIP {
+                1
+            } else if base == Register::RSP || base == Register::RBP {
+                2
+            } else if base == Register::None {
+                0
+            } else {
+                3
+            };
+            let ic = if ins.memory_index() != Register::None { 1 } else { 0 };
+            0x10 | (bc << 2) | ic
+        }
+        OpKind::Immediate8
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate32to64
+        | OpKind::Immediate64 => 2,
+        kind => {
+            if matches!(
+                kind,
+                OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+            ) {
+                3
+            } else {
+                4
+            }
+        }
+    }
+}
+
+fn insn_similarity(a: &Instruction, b: &Instruction) -> i32 {
+    if a.mnemonic() != b.mnemonic() {
+        return 0;
+    }
+    let mut s = 4i32;
+    let n = a.op_count().min(b.op_count());
+    for k in 0..n {
+        if operand_shape(a, k) == operand_shape(b, k) {
+            s += 1;
+        }
+    }
+    if a.op_count() == b.op_count() {
+        s += 1;
+    }
+    s
+}
+
+fn prologue_stats(img: &[u8], fn_start: u64, pat: &[u8]) -> (i32, i32, i32, i32) {
+    if fn_start as usize >= img.len() || pat.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let mut pdec = Decoder::with_ip(64, pat, 0, DecoderOptions::NONE);
+    let mut pat_ins: Vec<Instruction> = Vec::new();
+    for _ in 0..32 {
+        let ins = pdec.decode();
+        if ins.is_invalid() {
+            break;
+        }
+        pat_ins.push(ins);
+    }
+    if pat_ins.is_empty() {
+        return (0, 0, 0, 0);
+    }
+    let s = fn_start as usize;
+    let end = (s + pat.len() + 128).min(img.len());
+    let mut cdec = Decoder::with_ip(64, &img[s..end], fn_start, DecoderOptions::NONE);
+    let mut score = 0i32;
+    let mut full = 0i32;
+    let mut max_score = 0i32;
+    for p in &pat_ins {
+        max_score += 5 + p.op_count() as i32;
+        let ci = cdec.decode();
+        if ci.is_invalid() {
+            break;
+        }
+        let is = insn_similarity(p, &ci);
+        score += is;
+        if is == 5 + p.op_count() as i32 {
+            full += 1;
+        }
+    }
+    (score, full, max_score, pat_ins.len() as i32)
+}
+
+fn prologue_similarity(img: &[u8], fn_start: u64, pat: &[u8]) -> (i32, i32) {
+    let (s, f, _, _) = prologue_stats(img, fn_start, pat);
+    (s, f)
+}
+
+fn table_candidate_valid(d: &Dumper, qual: &str, v: u64) -> bool {
+    if !d.is_function_entry(v) {
+        return false;
+    }
+    for row in K_SIG_ROWS {
+        if row.qual != qual || row.kind != 0 || row.len == 0 {
+            continue;
+        }
+        let off = row.off as usize;
+        let len = row.len as usize;
+        if off + len > K_SIG_BYTES.len() {
+            continue;
+        }
+        let (score, full, max_score, npat) = prologue_stats(&d.img, v, &K_SIG_BYTES[off..off + len]);
+        if max_score > 0 && npat >= 2 && full >= 2 && score * 100 >= max_score * 80 {
+            return true;
+        }
+    }
+    false
+}
+
 fn mem_rank(base: Register) -> i32 {
     if base == Register::RIP {
         0
@@ -318,12 +468,33 @@ struct Dumper {
     code_lo: u64,
     code_hi: u64,
     func_table: Vec<(u64, u64)>,
+    imports: HashMap<u64, String>,
     data_refs: HashMap<u64, Vec<u64>>,
     anchored: HashMap<u64, Vec<u64>>,
     str_cache: HashMap<String, Vec<u64>>,
 }
 
 impl Dumper {
+    fn is_pdata_start(&self, rva: u64) -> bool {
+        matches!(self.function_range(rva), Some((b, _)) if b == rva)
+    }
+
+    fn is_function_entry(&self, rva: u64) -> bool {
+        if rva < self.code_lo || rva >= self.code_hi.min(self.img.len() as u64) {
+            return false;
+        }
+        if self.is_pdata_start(rva) {
+            return true;
+        }
+        let i = rva as usize;
+        rva & 0xF == 0
+            && i >= 2
+            && i < self.img.len()
+            && self.img[i] != 0xCC
+            && self.img[i - 1] == 0xCC
+            && self.img[i - 2] == 0xCC
+    }
+
     fn function_range(&self, va: u64) -> Option<(u64, u64)> {
         if self.func_table.is_empty() || va >= self.img.len() as u64 {
             return None;
@@ -441,6 +612,90 @@ impl Dumper {
             }
             if &self.rdata[i..i + n] == t && self.rdata[i + n] == 0 {
                 out.push(self.rdata_rva + i as u64);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn find_string_rvas_fuzzy(&self, text: &str) -> Vec<u64> {
+        let mut out = Vec::new();
+        if self.rdata.is_empty() || text.len() < 12 {
+            return out;
+        }
+        let nq = norm_alnum(text.as_bytes());
+        if nq.len() < 10 {
+            return out;
+        }
+        let mut qgrams: Vec<u32> = nq.windows(3).map(|w| ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32).collect();
+        qgrams.sort_unstable();
+        qgrams.dedup();
+        let min_len = (nq.len() * 55 / 100).max(6);
+        let max_len = (nq.len() * 165 / 100).max(nq.len() + 12);
+        let data = &self.rdata;
+        let mut best = 0f32;
+        let mut second = 0f32;
+        let mut best_raw: Vec<u8> = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            while pos < data.len() && (data[pos] < 0x20 || data[pos] > 0x7e) {
+                pos += 1;
+            }
+            let st = pos;
+            while pos < data.len() && data[pos] >= 0x20 && data[pos] <= 0x7e {
+                pos += 1;
+            }
+            if pos <= st || pos >= data.len() || data[pos] != 0 {
+                continue;
+            }
+            let raw = &data[st..pos];
+            if raw.len() < min_len || raw.len() > max_len {
+                continue;
+            }
+            let nc = norm_alnum(raw);
+            if nc.len() < min_len || nc.len() > max_len {
+                continue;
+            }
+            let mut shared = 0usize;
+            if nc.len() >= 3 {
+                for w in nc.windows(3) {
+                    let g = ((w[0] as u32) << 16) | ((w[1] as u32) << 8) | w[2] as u32;
+                    if qgrams.binary_search(&g).is_ok() {
+                        shared += 1;
+                    }
+                }
+            }
+            if shared < 2 && shared * 5 < qgrams.len() {
+                continue;
+            }
+            let r = lev_ratio(&nq, &nc);
+            if r > best + 1e-5 {
+                second = best;
+                best = r;
+                best_raw.clear();
+                best_raw.extend_from_slice(raw);
+            } else if r < best - 1e-5 && r > second {
+                second = r;
+            }
+        }
+        if best < 0.82 || (second > 0.0 && best - second < 0.03 && best < 0.97) {
+            return out;
+        }
+        if best_raw.is_empty() {
+            return out;
+        }
+        for p in memchr::memmem::find_iter(data, &best_raw) {
+            if p > 0 {
+                let prev = data[p - 1];
+                if prev >= 0x20 && prev <= 0x7e {
+                    continue;
+                }
+            }
+            let end = p + best_raw.len();
+            if end < data.len() && data[end] == 0 {
+                out.push(self.rdata_rva + p as u64);
                 if out.len() >= 16 {
                     break;
                 }
@@ -668,11 +923,51 @@ impl Dumper {
     }
 }
 
-fn resolve_offsets(d: &Dumper, rows: &[(&str, Mode)]) -> Vec<Resolved> {
+fn sig_row_for(qual: &str) -> Option<&'static SigRow> {
+    K_SIG_ROWS.iter().find(|r| r.qual == qual)
+}
+
+fn disambiguate_seed(d: &Dumper, qual: &str, hits: &BTreeSet<u64>) -> Option<u64> {
+    if hits.len() <= 1 {
+        return hits.iter().next().copied();
+    }
+    let row = sig_row_for(qual)?;
+    if row.kind != 0 && row.kind != 4 {
+        return None;
+    }
+    let off = row.off as usize;
+    let len = row.len as usize;
+    if off + len > K_SIG_BYTES.len() {
+        return None;
+    }
+    let pat = &K_SIG_BYTES[off..off + len];
+    let mut scored: Vec<(i32, i32, u64)> = hits
+        .iter()
+        .map(|&h| {
+            let (sim, full) = prologue_similarity(&d.img, h, pat);
+            let entry = if d.is_pdata_start(h) { 2 } else if d.is_function_entry(h) { 1 } else { 0 };
+            (sim * 4 + entry * 3, full, h)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    if scored.len() >= 2 {
+        let best = scored[0].0;
+        let second = scored[1].0;
+        if best >= 16 && best - second >= (best / 5).max(8) {
+            return Some(scored[0].2);
+        }
+    }
+    None
+}
+
+fn resolve_offsets_qual(d: &Dumper, rows: &[(&str, Mode, Option<&str>)]) -> Vec<Resolved> {
     let mut out = Vec::with_capacity(rows.len());
-    for &(text, mode) in rows {
+    for &(text, mode, qual) in rows {
         let mut r = Resolved::default();
-        let str_rvas = d.find_string_rvas(text);
+        let mut str_rvas = d.find_string_rvas(text);
+        if str_rvas.is_empty() {
+            str_rvas = d.find_string_rvas_fuzzy(text);
+        }
         if str_rvas.is_empty() {
             out.push(r);
             continue;
@@ -743,9 +1038,22 @@ fn resolve_offsets(d: &Dumper, rows: &[(&str, Mode)]) -> Vec<Resolved> {
         if let Some(&first) = hits.iter().next() {
             r.rva = first;
         }
+        if hits.len() > 1 {
+            if let Some(q) = qual {
+                if let Some(chosen) = disambiguate_seed(d, q, hits) {
+                    r.rva = chosen;
+                    r.distinct = 1;
+                }
+            }
+        }
         out.push(r);
     }
     out
+}
+
+fn resolve_offsets(d: &Dumper, rows: &[(&str, Mode)]) -> Vec<Resolved> {
+    let tmp: Vec<(&str, Mode, Option<&str>)> = rows.iter().map(|&(t, m)| (t, m, None)).collect();
+    resolve_offsets_qual(d, &tmp)
 }
 
 fn nth_site(d: &Dumper, fn_rva: u64, kind: ChainKind, want: u32) -> Option<u64> {
@@ -920,7 +1228,45 @@ impl MultiPat {
     }
 }
 
-fn find_sorted_table(img: &[u8], rdata_lo: u64, rdata_hi: u64, code_hi: u64) -> Option<(u64, usize)> {
+fn validate_sorted_table(
+    img: &[u8],
+    start: usize,
+    count: usize,
+    func_table: &[(u64, u64)],
+) -> usize {
+    let mut hits = 0usize;
+    for j in 0..count {
+        let off = start + j * 5;
+        if off + 4 > img.len() {
+            break;
+        }
+        let v = u32::from_le_bytes([img[off], img[off + 1], img[off + 2], img[off + 3]]) as u64;
+        if func_table.binary_search_by_key(&v, |x| x.0).is_ok() {
+            hits += 1;
+            continue;
+        }
+        let i = v as usize;
+        if v & 0xF == 0
+            && i >= 2
+            && i < img.len()
+            && img[i] != 0xCC
+            && img[i - 1] == 0xCC
+            && img[i - 2] == 0xCC
+        {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn find_sorted_table(
+    img: &[u8],
+    rdata_lo: u64,
+    rdata_hi: u64,
+    code_lo: u64,
+    code_hi: u64,
+    func_table: &[(u64, u64)],
+) -> Option<(u64, usize)> {
     let lo = rdata_lo as usize;
     let hi = (rdata_hi as usize).min(img.len());
     if hi <= lo {
@@ -935,23 +1281,34 @@ fn find_sorted_table(img: &[u8], rdata_lo: u64, rdata_hi: u64, code_hi: u64) -> 
         let mut prev = 0u32;
         while off + 4 <= hi {
             let v = u32::from_le_bytes([img[off], img[off + 1], img[off + 2], img[off + 3]]);
-            let valid = v >= 0x1000 && (v as u64) < code_hi;
-            if valid {
-                if cur_len > 0 && v > prev {
-                    cur_len += 1;
-                } else {
+            let valid = v as u64 >= code_lo && (v as u64) < code_hi;
+            if valid && cur_len > 0 && v > prev {
+                cur_len += 1;
+                prev = v;
+            } else {
+                if cur_len >= 1000 && cur_len > best_len {
+                    let hits = validate_sorted_table(img, cur_start, cur_len, func_table);
+                    if hits * 100 >= cur_len * 80 {
+                        best_len = cur_len;
+                        best_start = cur_start;
+                    }
+                }
+                if valid {
                     cur_start = off;
                     cur_len = 1;
+                    prev = v;
+                } else {
+                    cur_len = 0;
                 }
-                prev = v;
-                if cur_len > best_len {
-                    best_len = cur_len;
-                    best_start = cur_start;
-                }
-            } else {
-                cur_len = 0;
             }
             off += 5;
+        }
+        if cur_len >= 1000 && cur_len > best_len {
+            let hits = validate_sorted_table(img, cur_start, cur_len, func_table);
+            if hits * 100 >= cur_len * 80 {
+                best_len = cur_len;
+                best_start = cur_start;
+            }
         }
     }
     if best_len >= 1000 {
@@ -1237,6 +1594,82 @@ fn valid_flag_name(s: &[u8]) -> bool {
     s[1..]
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn read_cstr(b: &[u8], off: usize, max: usize) -> Option<String> {
+    if off >= b.len() {
+        return None;
+    }
+    let end = (off + max).min(b.len());
+    let len = b[off..end].iter().position(|&c| c == 0)?;
+    let s = &b[off..off + len];
+    if s.is_empty() || !s.iter().all(|&c| c >= 0x20 && c <= 0x7e) {
+        return None;
+    }
+    std::str::from_utf8(s).ok().map(|x| x.to_string())
+}
+
+fn parse_imports(img: &[u8]) -> HashMap<u64, String> {
+    let mut out: HashMap<u64, String> = HashMap::new();
+    if img.len() < 0x40 || rd16(img, 0) != 0x5A4D {
+        return out;
+    }
+    let pe = rd32(img, 0x3C) as usize;
+    if pe + 24 > img.len() || rd32(img, pe) != 0x0000_4550 {
+        return out;
+    }
+    let opt = pe + 24;
+    let magic = rd16(img, opt);
+    let dd = if magic == 0x20b { opt + 112 } else { opt + 96 };
+    if dd + 16 > img.len() {
+        return out;
+    }
+    let imp_rva = rd32(img, dd + 8) as usize;
+    let imp_sz = rd32(img, dd + 12) as usize;
+    if imp_rva == 0 || imp_rva >= img.len() {
+        return out;
+    }
+    let max_desc = (imp_sz / 20).clamp(1, 4096);
+    let mut p = imp_rva;
+    for _ in 0..max_desc {
+        if p + 20 > img.len() {
+            break;
+        }
+        let oft = rd32(img, p) as usize;
+        let name_rva = rd32(img, p + 12) as usize;
+        let ft = rd32(img, p + 16) as usize;
+        if oft == 0 && name_rva == 0 && ft == 0 {
+            break;
+        }
+        let dll = read_cstr(img, name_rva, 256).unwrap_or_default();
+        let mut thunk = if oft != 0 { oft } else { ft };
+        let mut slot = if ft != 0 { ft } else { oft };
+        for _ in 0..8192 {
+            if thunk + 8 > img.len() || slot + 8 > img.len() {
+                break;
+            }
+            let val = rd64(img, thunk);
+            if val == 0 {
+                break;
+            }
+            if val >> 63 == 0 {
+                let nr = val as usize;
+                if nr + 2 < img.len() {
+                    if let Some(func) = read_cstr(img, nr + 2, 512) {
+                        if !dll.is_empty() {
+                            out.entry(slot as u64).or_insert_with(|| format!("{}!{}", dll, func));
+                        } else {
+                            out.entry(slot as u64).or_insert(func);
+                        }
+                    }
+                }
+            }
+            thunk += 8;
+            slot += 8;
+        }
+        p += 20;
+    }
+    out
 }
 
 fn load_image(path: &Path) -> Result<Vec<u8>, String> {
@@ -2731,6 +3164,7 @@ fn main() {
     let rd_lo = b.rdata_lo as usize;
     let rd_hi = (b.rdata_hi as usize).min(img.len());
     let rdata = img[rd_lo..rd_hi].to_vec();
+    let imports = parse_imports(&img);
     let mut d = Dumper {
         img,
         rdata,
@@ -2738,6 +3172,7 @@ fn main() {
         code_lo,
         code_hi,
         func_table,
+        imports,
         data_refs: HashMap::new(),
         anchored: HashMap::new(),
         str_cache: HashMap::new(),
@@ -2849,8 +3284,11 @@ fn main() {
     let n = names.len();
     let mut slots = vec![Slot::default(); n];
 
-    let a_rows: Vec<(&str, Mode)> = K_STR_ROWS.iter().map(|r| (r.text, r.mode)).collect();
-    let got = resolve_offsets(&d, &a_rows);
+    let a_rows: Vec<(&str, Mode, Option<&str>)> = K_STR_ROWS
+        .iter()
+        .map(|r| (r.text, r.mode, Some(r.qual)))
+        .collect();
+    let got = resolve_offsets_qual(&d, &a_rows);
     let mut wave_a = 0usize;
     for i in 0..K_STR_ROWS.len() {
         let at = by_qual[K_STR_ROWS[i].qual];
@@ -2862,27 +3300,25 @@ fn main() {
             wave_a += 1;
         }
     }
-    let table = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_hi);
-    let table_ref = table.map(|(s, c)| s == TSTART && c == TCOUNT).unwrap_or(false);
-    let mut wave_b = 0usize;
-    if table_ref {
+    let table = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
+    let mut table_candidates: Vec<(&'static str, u64)> = Vec::new();
+    if let Some((table_start, table_count)) = table {
         for r in K_TABLE_ROWS {
-            let pos = TSTART as usize + r.index as usize * 5;
+            if r.index as usize >= table_count {
+                continue;
+            }
+            let pos = table_start as usize + r.index as usize * 5;
             if pos + 5 > d.img.len() {
                 continue;
             }
-            let v = u32::from_le_bytes([d.img[pos], d.img[pos + 1], d.img[pos + 2], d.img[pos + 3]]);
-            if v < 0x1000 || v >= 0x6939000 {
+            let v = u32::from_le_bytes([d.img[pos], d.img[pos + 1], d.img[pos + 2], d.img[pos + 3]]) as u64;
+            if v < code_lo || v >= code_hi {
                 continue;
             }
-            let at = by_qual[r.qual];
-            slots[at].rva = v as u64;
-            slots[at].refs = 1;
-            slots[at].distinct = 1;
-            slots[at].confirmed = false;
-            wave_b += 1;
+            table_candidates.push((r.qual, v));
         }
     }
+    let mut wave_b = 0usize;
     let n_pat = K_PAT_ROWS.len();
     let mut wave_e = 0usize;
     for i in 0..n_pat {
@@ -2944,6 +3380,19 @@ fn main() {
         slots[at].distinct = 1;
         slots[at].confirmed = false;
         sig_r_ok += 1;
+    }
+    for &(qual, v) in &table_candidates {
+        let at = by_qual[qual];
+        if slots[at].rva != 0 {
+            continue;
+        }
+        if table_candidate_valid(&d, qual, v) {
+            slots[at].rva = v;
+            slots[at].refs = 1;
+            slots[at].distinct = 1;
+            slots[at].confirmed = false;
+            wave_b += 1;
+        }
     }
     let n_lay = K_LAY_ROWS.len();
     let mut lay_val = vec![0u64; n_lay];
