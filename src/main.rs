@@ -2550,19 +2550,10 @@ fn usage(prog: &str) {
     eprintln!("       patches.hpp");
 }
 
-fn print_header(
-    exe_path: &Path,
-    out_dir: &str,
-    version: &str,
-    client_build: &str,
-    rva_count: usize,
-    lay_count: usize,
-) {
-    let total = rva_count + lay_count;
-    println!();
+fn print_banner(subtitle: &str) {
     if ansi_enabled() {
         let inner = 68usize;
-        let plain = "ORION DUMPER  ·  offline Orion offset resolver";
+        let plain = format!("ORION DUMPER  ·  {}", subtitle);
         let pad = inner.saturating_sub(2 + plain.chars().count());
         let bar = "─".repeat(inner);
         println!(
@@ -2575,7 +2566,7 @@ fn print_header(
             "{}  {}  {}",
             styled("ORION DUMPER", BOLD),
             styled("·", CYAN),
-            styled("offline Orion offset resolver", DIM)
+            styled(subtitle, DIM)
         );
         println!(
             "  {}  {}{}{}",
@@ -2591,8 +2582,46 @@ fn print_header(
             styled("╯", CYAN)
         );
     } else {
-        println!("orion_dumper  -  offline Orion offset resolver");
+        println!("orion_dumper  -  {}", subtitle);
     }
+}
+
+fn print_integrity_header(input: &Path, output: &Path, version: &str) {
+    println!();
+    print_banner("offline Orion integrity dumper");
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "build"), DIM),
+        styled(version, CYAN)
+    );
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "image"), DIM),
+        input.display()
+    );
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "output"), DIM),
+        output.display()
+    );
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "targets"), DIM),
+        styled("integrity patches", BOLD)
+    );
+}
+
+fn print_header(
+    exe_path: &Path,
+    out_dir: &str,
+    version: &str,
+    client_build: &str,
+    rva_count: usize,
+    lay_count: usize,
+) {
+    let total = rva_count + lay_count;
+    println!();
+    print_banner("offline Orion offset resolver");
     println!(
         "  {} {}",
         styled(&format!("{:<7}", "build"), DIM),
@@ -2730,55 +2759,93 @@ fn main() {
             &default_dll_out
         };
         let patch_path = dll_out.join("patches.hpp");
-        println!();
-        println!(
-            "  {}  {}",
-            styled("ORION DUMPER", BOLD),
-            styled("· integrity patches", DIM)
-        );
-        println!(
-            "  {} {}",
-            styled(&format!("{:<7}", "input"), DIM),
-            exe_path.display()
-        );
-        println!(
-            "  {} {}",
-            styled(&format!("{:<7}", "output"), DIM),
-            patch_path.display()
-        );
-        println!();
-        let info = match integrity::write_outputs(
-            integrity::RunConfig {
-                out_dir: dll_out,
-                input: exe_path,
-                version: &version,
-                elapsed: wall.elapsed().as_secs_f64(),
-                link: K_HPP_LINK,
-                no_stock,
-                banner: true,
-            },
-            |line| println!("  {}", line),
-        ) {
+        print_integrity_header(exe_path, &patch_path, &version);
+        const DLL_STAGES: usize = 3;
+        let st = Stage::begin_at(1, DLL_STAGES, "Extracting .byfron payload", wall);
+        let payload = match integrity::extract_payload(exe_path) {
             Ok(v) => v,
             Err(e) => fail(&format!("cannot dump integrity patches: {}", e)),
         };
+        st.done(&format!(
+            "{}  {}  base RVA {:#x}",
+            fmt_bytes(payload.bytes.len() as u64),
+            payload.origin,
+            payload.base_rva
+        ));
+
+        let st = Stage::begin(2, DLL_STAGES, "Scanning integrity patches");
+        let mut result = integrity::scan_payload(&payload.bytes, payload.base_rva);
+        let embedded = result.total();
+        let (stock_path, recovered) =
+            integrity::recover_stock(exe_path, &mut result, no_stock, |_| {});
+        let scan_detail = if let Some(path) = &stock_path {
+            format!(
+                "{} embedded + {} stock = {} patches  ·  {}",
+                embedded,
+                recovered,
+                result.total(),
+                path.display()
+            )
+        } else if no_stock {
+            format!("{} patches  ·  stock recovery disabled", result.total())
+        } else {
+            format!("{} patches", result.total())
+        };
+        st.done(&scan_detail);
+
+        let elapsed_s = wall.elapsed().as_secs_f64();
+        let st = Stage::begin(3, DLL_STAGES, "Writing outputs");
+        let patch_path = match integrity::write_artifacts(
+            dll_out,
+            &version,
+            elapsed_s,
+            K_HPP_LINK,
+            true,
+            &result,
+        ) {
+            Ok(v) => v,
+            Err(e) => fail(&format!("cannot write outputs: {}", e)),
+        };
+        st.done(&format!(
+            "patches.hpp ({} patches) -> {}",
+            result.total(),
+            dll_out.display()
+        ));
+
         println!();
-        println!("  {}", styled("Patch summary:", BOLD));
-        for (name, count) in &info.categories {
-            println!("    {} {}", styled(&format!("{:<36}", name), DIM), count);
+        println!("  {}", styled("INTEGRITY PATCHES", BOLD));
+        for (name, count) in result.category_rows() {
+            println!(
+                "    {} {}",
+                styled(&format!("{:<36}", name), DIM),
+                count
+            );
         }
         println!(
             "    {} {}",
             styled(&format!("{:<36}", "TOTAL"), BOLD),
-            styled(&info.total.to_string(), GREEN)
+            styled(&result.total().to_string(), GREEN)
         );
+
         println!();
+        println!("  {}", styled(&"─".repeat(68), DIM));
         println!(
-            "  {} {} in {:.2}s · {} patches -> {}",
+            "  {} {} {}",
             styled("✓", GREEN),
             styled("COMPLETED", GREEN),
-            wall.elapsed().as_secs_f64(),
-            info.total,
+            styled(&format!("in {:.2}s", wall.elapsed().as_secs_f64()), DIM)
+        );
+        println!(
+            "    {} {} resolved",
+            styled(&format!("{:<7}", "patches"), DIM),
+            styled(
+                &format!("{}/{}", result.total(), result.total()),
+                ratio_style(result.total(), result.total())
+            )
+        );
+        println!(
+            "    {} {}",
+            styled(&format!("{:<7}", "output"), DIM),
             patch_path.display()
         );
         pause_if_standalone();
