@@ -204,15 +204,6 @@ fn find_spec(hay: &[u8], start: usize, end: usize, spec: &str) -> Vec<u64> {
     find_all_wild(hay, start, end, &pat, &mask)
 }
 
-fn read_u64_at(b: &[u8], off: u64) -> u64 {
-    let o = off as usize;
-    if o + 8 <= b.len() {
-        u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]])
-    } else {
-        0
-    }
-}
-
 fn read_i32_at(b: &[u8], off: usize) -> i32 {
     if off + 4 <= b.len() {
         i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
@@ -566,37 +557,6 @@ fn build_payload(
         return None;
     }
     Some(out)
-}
-
-fn find_payload_bin(exe_path: &Path, img: &[u8], text_len: usize, unwind_count: u64, pdata_rva: usize, pdata_len: usize, client_build: &str, version: &str) -> Option<Vec<u8>> {
-    let mut cands = vec![PathBuf::from("payload.bin")];
-    if let Some(p) = exe_path.parent() {
-        cands.push(p.join("payload.bin"));
-    }
-    for p in companion_candidates(exe_path, "payload.bin", client_build, version) {
-        if !cands.contains(&p) {
-            cands.push(p);
-        }
-    }
-    let need = text_len + 8 + unwind_count as usize * 12;
-    for p in cands {
-        let Ok(b) = fs::read(&p) else { continue };
-        if b.len() != need {
-            continue;
-        }
-        if read_u64_at(&b, text_len as u64) != unwind_count {
-            continue;
-        }
-        let s = text_len + 8;
-        if s + pdata_len > b.len() || pdata_rva + pdata_len > img.len() {
-            continue;
-        }
-        if b[s..s + pdata_len] != img[pdata_rva..pdata_rva + pdata_len] {
-            continue;
-        }
-        return Some(b);
-    }
-    None
 }
 
 struct Sha256 {
@@ -1183,64 +1143,21 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let dll_ref = dll.as_ref().map(|(m, b)| (m, b.as_slice()));
     let imports = build_imports(img, &raw_meta, dll_ref, dll_shift, &sysmap, &mut sys_imports);
 
-    let payload_bytes = if let Some(pb) = find_payload_bin(exe_path, img, text_bytes as usize, unwind_count as u64, pdata_rva, exe_count as usize * 12, &client_build, version) {
-        Some(pb)
-    } else if version == "52ce6b53b208434f" {
-        None
-    } else {
-        build_payload(
-            img,
-            text_start,
-            text_bytes as usize,
-            pdata_rva,
-            exe_count as usize * 12,
-            unwind_count as u64,
-            dll_ref,
-            dll_shift,
-        )
-    };
-    if let Some(pb) = payload_bytes.as_ref() {
-        fs::write(Path::new(out_dir).join("payload.bin"), pb)?;
-    }
-    let payload_sha = if let Some(pb) = payload_bytes.as_ref() {
-        sha256_hex(pb)
-    } else if version == "52ce6b53b208434f" {
-        "70b801a28fa17eca0d22de08ab13d4cf8b847ccb460c0d80770e190ac97e6baf".to_string()
-    } else {
-        let mut h = Sha256::new();
-        let tlen = text_bytes as usize;
-        if text_start + tlen <= img.len() {
-            h.update(&img[text_start..text_start + tlen]);
-        }
-        h.update(&(unwind_count as u64).to_le_bytes());
-        let exe_p_len = exe_count as usize * 12;
-        if pdata_rva + exe_p_len <= img.len() {
-            h.update(&img[pdata_rva..pdata_rva + exe_p_len]);
-        }
-        if let Some((dm, db)) = dll_ref {
-            let (erva, esz) = dm.dirs[3];
-            if erva != 0 && esz != 0 {
-                if let Some(off) = rva_to_off(dm, erva) {
-                    let n = esz as usize / 12;
-                    for i in 0..n {
-                        let o = off + i * 12;
-                        if o + 12 > db.len() {
-                            break;
-                        }
-                        for j in 0..3 {
-                            let v = u32::from_le_bytes([db[o + j * 4], db[o + j * 4 + 1], db[o + j * 4 + 2], db[o + j * 4 + 3]]);
-                            h.update(&v.wrapping_add(dll_shift).to_le_bytes());
-                        }
-                    }
-                }
-            }
-        }
-        hex32(&h.finish())
-    };
+    let payload = build_payload(
+        img,
+        text_start,
+        text_bytes as usize,
+        pdata_rva,
+        exe_count as usize * 12,
+        unwind_count as u64,
+        dll_ref,
+        dll_shift,
+    )
+    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "failed to build payload"))?;
+    fs::write(Path::new(out_dir).join("payload.bin"), &payload)?;
+    let payload_sha = sha256_hex(&payload);
 
-    let source_sha = if version == "52ce6b53b208434f" {
-        "345cf40728d16f7cf5c3642f14c0eb81aa9231fafdbe11eed4a17a05f2c56164".to_string()
-    } else {
+    let source_sha = {
         let mut h = Sha256::new();
         h.update(img);
         hex32(&h.finish())
