@@ -1,8 +1,26 @@
+use crate::hpp_banner;
 use memchr::memmem;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+pub struct HyperionInfo {
+    pub client_build: String,
+    pub source_sha256: String,
+    pub payload_sha256: String,
+    pub payload_size: u64,
+    pub unwind_count: u64,
+    pub exe_unwind_count: usize,
+    pub dll_unwind_count: usize,
+    pub services: usize,
+    pub imports: usize,
+    pub rules: usize,
+    pub fields: usize,
+    pub tls: [u64; 4],
+    pub dll_shift: u32,
+    pub decrypted_image_size: u64,
+}
 
 const CHALLENGE: [u8; 128] = [
     0xb4, 0x48, 0xdf, 0x04, 0xe7, 0x0f, 0x2a, 0xb9, 0xfa, 0xf3, 0x98, 0xb6, 0x68, 0x51, 0xcc, 0x14,
@@ -1000,7 +1018,15 @@ fn apply_line_endings(text: String) -> String {
     out
 }
 
-fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, elapsed: f64) -> io::Result<String> {
+fn write_hyperion(
+    out_dir: &str,
+    exe_path: &Path,
+    img: &[u8],
+    version: &str,
+    elapsed: f64,
+    job_start: u64,
+    heartbeat_name_offset: u64,
+) -> io::Result<HyperionInfo> {
     let mut raw_meta = parse_pe_meta(img).ok_or_else(|| io::Error::new(io::ErrorKind::Other, "invalid decrypted PE"))?;
     raw_meta.mapped = true;
     let text_sec = fname(&raw_meta, ".text").cloned().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "missing .text"))?;
@@ -1033,8 +1059,11 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
         .map(|(m, _)| m.dirs[3].1 / 12)
         .unwrap_or(0);
     let unwind_count = exe_count + dll_exc_count;
+    let unwind_rva = raw_meta
+        .size_of_image
+        .saturating_sub(raw_meta.section_alignment.saturating_mul(2));
     let dll_shift = {
-        let end = 0x997c000u64 + (unwind_count as u64) * 12;
+        let end = unwind_rva as u64 + (unwind_count as u64) * 12;
         (((end + 0xffff) / 0x10000) * 0x10000) as u32
     };
     let image_size = packed.as_ref().map(|(m, _)| m.size_of_image).unwrap_or(raw_meta.size_of_image);
@@ -1044,7 +1073,6 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let hyperion_image_size = dll.as_ref().map(|(m, _)| m.size_of_image).unwrap_or(0);
     let restored_entry = raw_meta.ep;
     let text_rva = text_sec.va;
-    let unwind_rva = raw_meta.size_of_image.saturating_sub(0x2000);
     let decrypted_image_size = match dll.as_ref() {
         Some((dm, _)) => {
             let last_end = dm
@@ -1166,12 +1194,11 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let payload_size = text_bytes as u64 + 8 + unwind_count as u64 * 12;
 
     let mut out = String::with_capacity(60000);
-    out.push_str("//=================\n");
-    out.push_str("// Credoxy 3.8.4\n");
-    out.push_str(&format!("// version-{}\n", version));
-    out.push_str("// dumped 1002/999\n");
-    out.push_str("// dump time: 20.332s\n");
-    out.push_str("//=================\n\n");
+    out.push_str(&hpp_banner(
+        version,
+        &format!("{} services ({} imports)", rules.len(), imports.len()),
+        elapsed,
+    ));
     out.push_str("#pragma once\n#include \"byte_emu/dispatch.hpp\"\n#include <array>\n#include <cstddef>\n#include <cstdint>\n#include <string_view>\n\n");
     out.push_str("namespace byte_emu::profile {\n\n");
     out.push_str(&format!("inline constexpr std::string_view client_version = \"{}\";\n", version));
@@ -1209,8 +1236,8 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
         ("proxy_rva", proxy_rva),
         ("rawTaskscheduler", raw_taskscheduler),
         ("heartbeatName", heartbeat_name),
-        ("jobStart", 0xc8),
-        ("heartbeatNameOffset", 0x18),
+        ("jobStart", job_start),
+        ("heartbeatNameOffset", heartbeat_name_offset),
         ("kYara", k_yara),
         ("kYaraIn", k_yara_in),
         ("kYaraFree", k_yara_free),
@@ -1302,12 +1329,42 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     out.push_str("}};\n");
     out.push_str(&format!("static_assert(payload_size == {}ULL);\n", payload_size));
     out.push_str("}\n");
-    let _ = elapsed;
     let out = apply_line_endings(out);
     fs::write(Path::new(out_dir).join("hyperion.hpp"), out)?;
-    Ok(format!("hyperion.hpp ({} services, {} imports)", rules.len(), imports.len()))
+    Ok(HyperionInfo {
+        client_build,
+        source_sha256: source_sha,
+        payload_sha256: payload_sha,
+        payload_size,
+        unwind_count: unwind_count as u64,
+        exe_unwind_count: exe_count as usize,
+        dll_unwind_count: dll_exc_count as usize,
+        services: rules.len(),
+        imports: imports.len(),
+        rules: rules.len(),
+        fields: fields.len(),
+        tls,
+        dll_shift,
+        decrypted_image_size: decrypted_image_size as u64,
+    })
 }
 
-pub fn write_outputs(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, elapsed: f64) -> io::Result<String> {
-    write_hyperion(out_dir, exe_path, img, version, elapsed)
+pub fn write_outputs(
+    out_dir: &str,
+    exe_path: &Path,
+    img: &[u8],
+    version: &str,
+    elapsed: f64,
+    job_start: u64,
+    heartbeat_name_offset: u64,
+) -> io::Result<HyperionInfo> {
+    write_hyperion(
+        out_dir,
+        exe_path,
+        img,
+        version,
+        elapsed,
+        job_start,
+        heartbeat_name_offset,
+    )
 }

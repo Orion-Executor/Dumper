@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 #[inline]
@@ -97,6 +98,63 @@ fn call_target(img: &[u8], va: u64) -> u64 {
     }
 }
 
+const RESET: &str = "\x1b[0m";
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[90m";
+const CYAN: &str = "\x1b[36m";
+const GREEN: &str = "\x1b[92m";
+const YELLOW: &str = "\x1b[93m";
+const RED: &str = "\x1b[91m";
+
+#[cfg(windows)]
+fn enable_vt() {
+    extern "system" {
+        fn GetStdHandle(n: u32) -> isize;
+        fn GetConsoleMode(h: isize, mode: *mut u32) -> i32;
+        fn SetConsoleMode(h: isize, mode: u32) -> i32;
+    }
+    unsafe {
+        let h = GetStdHandle(0xfffffff5);
+        if h == 0 || h == -1 {
+            return;
+        }
+        let mut mode = 0u32;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            let _ = SetConsoleMode(h, mode | 0x0004);
+        }
+    }
+}
+
+fn ansi_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = io::stdout().is_terminal();
+        #[cfg(windows)]
+        if on {
+            enable_vt();
+        }
+        on
+    })
+}
+
+fn styled(s: &str, code: &str) -> String {
+    if ansi_enabled() {
+        format!("{}{}{}", code, s, RESET)
+    } else {
+        s.to_string()
+    }
+}
+
+fn ratio_style(n: usize, total: usize) -> &'static str {
+    if total > 0 && n >= total {
+        GREEN
+    } else if n > 0 {
+        YELLOW
+    } else {
+        RED
+    }
+}
+
 struct Progress {
     total: u64,
     start: Instant,
@@ -140,21 +198,52 @@ impl Progress {
         } else {
             100.0
         };
-        let width = 28usize;
+        let width = 26usize;
         let filled = ((pct / 100.0) * width as f64).round() as usize;
         let filled = filled.min(width);
-        let bar = format!("{}{}", "#".repeat(filled), "-".repeat(width - filled));
         let mb = 1024.0 * 1024.0;
-        let line = format!(
-            "  [{}] {:5.1}% {:>7.1}/{:>7.1} MB {:>5.1}s {}",
-            bar,
-            pct,
-            cur as f64 / mb,
-            self.total as f64 / mb,
-            self.start.elapsed().as_secs_f64(),
-            suffix
-        );
-        print!("\r{:<120}", line);
+        let elapsed = self.start.elapsed().as_secs_f64();
+        let line = if ansi_enabled() {
+            let bar = format!(
+                "{}[{}{}{}{}]{}",
+                DIM,
+                CYAN,
+                "█".repeat(filled),
+                DIM,
+                "░".repeat(width - filled),
+                RESET
+            );
+            format!(
+                "    {} {:>5.1}%  {} {}  {} {} {}",
+                bar,
+                pct,
+                styled(&format!("{:>6.1}", cur as f64 / mb), BOLD),
+                styled(&format!("/{:.1} MB", self.total as f64 / mb), DIM),
+                styled(&format!("{:>5.1}s", elapsed), CYAN),
+                styled("│", DIM),
+                suffix
+            )
+        } else {
+            let bar = format!(
+                "[{}{}]",
+                "#".repeat(filled),
+                "-".repeat(width - filled)
+            );
+            format!(
+                "    {} {:5.1}% {:>6.1}/{:>6.1} MB {:>5.1}s {}",
+                bar,
+                pct,
+                cur as f64 / mb,
+                self.total as f64 / mb,
+                elapsed,
+                suffix
+            )
+        };
+        if ansi_enabled() {
+            print!("\r\x1b[2K{}", line);
+        } else {
+            print!("\r{:<120}", line);
+        }
         let _ = io::stdout().flush();
         if done {
             println!();
@@ -163,20 +252,18 @@ impl Progress {
 }
 
 struct Stage {
-    num: usize,
-    total: usize,
-    title: &'static str,
     start: Instant,
 }
 
 impl Stage {
     fn begin(num: usize, total: usize, title: &'static str) -> Self {
         println!();
-        println!("[{}/{}] {}", num, total, title);
+        println!(
+            "  {}  {}",
+            styled(&format!("[{}/{}]", num, total), CYAN),
+            styled(title, BOLD)
+        );
         Stage {
-            num,
-            total,
-            title,
             start: Instant::now(),
         }
     }
@@ -186,10 +273,13 @@ impl Stage {
     }
 
     fn done(self, detail: &str) {
-        let _ = self.num;
-        let _ = self.total;
-        let _ = self.title;
-        println!("  done in {:.2}s  {}", self.elapsed(), detail);
+        println!(
+            "  {} {}  {} {}",
+            styled("✓", GREEN),
+            styled(&format!("{:.2}s", self.elapsed()), GREEN),
+            styled("·", DIM),
+            detail
+        );
     }
 }
 
@@ -2067,6 +2157,13 @@ fn scan_fflags(img: &[u8], b: &Bounds) -> Vec<(String, u64)> {
     out
 }
 
+pub(crate) fn hpp_banner(version: &str, detail: &str, elapsed_s: f64) -> String {
+    format!(
+        "// Orion Dumper - {} - {} - {:.2}s | {}\n",
+        version, detail, elapsed_s, K_HPP_LINK
+    )
+}
+
 fn write_outputs(
     out_dir: &str,
     names: &[String],
@@ -2079,7 +2176,7 @@ fn write_outputs(
     fflags: &[(String, u64)],
     img: &[u8],
     exe_path: &Path,
-) -> std::io::Result<()> {
+) -> std::io::Result<hyperion::HyperionInfo> {
     fs::create_dir_all(out_dir)?;
 
     let mut j = String::new();
@@ -2208,13 +2305,10 @@ fn write_outputs(
         body.push_str("    }\n");
     }
     body.push_str("}\n");
-    let banner = format!(
-        "// Orion Dumper - {} - {} (+{} aliases) - {:.2}s | {}\n",
+    let banner = hpp_banner(
         version,
-        value_by_qual.len(),
-        alias_written,
+        &format!("{} (+{} aliases)", value_by_qual.len(), alias_written),
         elapsed_s,
-        K_HPP_LINK
     );
     let mut h = String::with_capacity(banner.len() + 64 + body.len());
     h.push_str(&banner);
@@ -2222,15 +2316,13 @@ fn write_outputs(
     fs::write(Path::new(out_dir).join("offsets.hpp"), h)?;
 
     let (struct_count, field_count, enc_count) = struct_stats(struct_body);
-    let struct_banner = format!(
-        "// Orion Dumper - {} - {} offsets ({} structs) - {}/{} enc - {:.2}s | {}\n",
+    let struct_banner = hpp_banner(
         version,
-        field_count,
-        struct_count,
-        enc_count,
-        enc_count,
+        &format!(
+            "{} offsets ({} structs) - {}/{} enc",
+            field_count, struct_count, enc_count, enc_count
+        ),
         elapsed_s,
-        K_HPP_LINK
     );
     let mut s = String::new();
     s.push_str(&struct_banner);
@@ -2246,12 +2338,10 @@ fn write_outputs(
         }
     }
     let mut ff = String::new();
-    ff.push_str(&format!(
-        "// Orion Dumper - {} - {} fflags - {:.2}s | {}\n",
+    ff.push_str(&hpp_banner(
         version,
-        fflags.len(),
+        &format!("{} fflags", fflags.len()),
         elapsed_s,
-        K_HPP_LINK
     ));
     ff.push_str("#pragma once\n#include \"core/roblox/offsets/client.hpp\"\n\n#include <cstdint>\n#include <string>\n\n");
     ff.push_str("namespace FFlagOffsets\n{\n");
@@ -2277,10 +2367,31 @@ fn write_outputs(
     ff.push_str("} // namespace FFlags\n\n");
     ff.push_str("} // namespace FFlagOffsets\n");
     fs::write(Path::new(out_dir).join("fflags.hpp"), ff)?;
-    let _ = hyperion::write_outputs(out_dir, exe_path, img, version, elapsed_s)?;
+
+    let mut job_start = 0u64;
+    let mut heartbeat_name_offset = 0u64;
+    for (i, r) in K_LAY_ROWS.iter().enumerate() {
+        if !lay_have[i] {
+            continue;
+        }
+        if r.qual == "Orion::Layout::Scheduler::JobStart" {
+            job_start = lay_val[i];
+        } else if r.qual == "Orion::Layout::Scheduler::JobTypeName" {
+            heartbeat_name_offset = lay_val[i];
+        }
+    }
+    let info = hyperion::write_outputs(
+        out_dir,
+        exe_path,
+        img,
+        version,
+        elapsed_s,
+        job_start,
+        heartbeat_name_offset,
+    )?;
 
     let _ = (written, resolved, confirmed, lay_resolved, struct_count);
-    Ok(())
+    Ok(info)
 }
 
 fn struct_stats(body: &str) -> (usize, usize, usize) {
@@ -2335,7 +2446,7 @@ fn pause_if_standalone() {
     let mut pids = [0u32; 4];
     let n = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) };
     if n == 1 {
-        print!("\nPress Enter to close...");
+        print!("\n  {} ", styled("Press Enter to close...", DIM));
         let _ = io::stdout().flush();
         let mut line = String::new();
         let _ = io::stdin().read_line(&mut line);
@@ -2350,10 +2461,116 @@ fn usage(prog: &str) {
     eprintln!();
     eprintln!("usage: {} <decrypted.exe> [outDir]", prog);
     eprintln!();
-    eprintln!("  -h, --help             show this help");
+    eprintln!("  -h, --help    show this help");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, structs.hpp and fflags.hpp");
+    eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, structs.hpp,");
+    eprintln!("       fflags.hpp, hyperion.hpp and payload.bin");
+}
+
+fn print_header(exe_path: &Path, out_dir: &str, version: &str, rva_count: usize, lay_count: usize) {
+    let total = rva_count + lay_count;
+    println!();
+    if ansi_enabled() {
+        let inner = 68usize;
+        let plain = "ORION DUMPER  ·  offline Orion offset resolver";
+        let pad = inner.saturating_sub(2 + plain.chars().count());
+        let bar = "─".repeat(inner);
+        println!(
+            "  {}{}{}",
+            styled("╭", CYAN),
+            styled(&bar, DIM),
+            styled("╮", CYAN)
+        );
+        let content = format!(
+            "{}  {}  {}",
+            styled("ORION DUMPER", BOLD),
+            styled("·", CYAN),
+            styled("offline Orion offset resolver", DIM)
+        );
+        println!(
+            "  {}  {}{}{}",
+            styled("│", CYAN),
+            content,
+            " ".repeat(pad),
+            styled("│", CYAN)
+        );
+        println!(
+            "  {}{}{}",
+            styled("╰", CYAN),
+            styled(&bar, DIM),
+            styled("╯", CYAN)
+        );
+    } else {
+        println!("orion_dumper  -  offline Orion offset resolver");
+    }
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "build"), DIM),
+        styled(version, CYAN)
+    );
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "image"), DIM),
+        exe_path.display()
+    );
+    println!(
+        "  {} {}",
+        styled(&format!("{:<7}", "output"), DIM),
+        out_dir
+    );
+    println!(
+        "  {} {} rva + {} layout = {}",
+        styled(&format!("{:<7}", "targets"), DIM),
+        rva_count,
+        lay_count,
+        styled(&total.to_string(), BOLD)
+    );
+}
+
+fn print_hyperion_info(info: &hyperion::HyperionInfo) {
+    let label = |s: &str| styled(&format!("{:<14}", s), DIM);
+    println!();
+    println!("  {}", styled("HYPERION PROFILE", BOLD));
+    println!("    {} {}", label("client_build"), info.client_build);
+    println!(
+        "    {} {} bytes ({})",
+        label("payload_size"),
+        info.payload_size,
+        fmt_bytes(info.payload_size)
+    );
+    println!("    {} {}", label("payload_sha256"), info.payload_sha256);
+    println!("    {} {}", label("source_sha256"), info.source_sha256);
+    println!(
+        "    {} 0x{:x} entries (exe 0x{:x} + dll 0x{:x})",
+        label("unwind_count"),
+        info.unwind_count,
+        info.exe_unwind_count,
+        info.dll_unwind_count
+    );
+    println!(
+        "    {} {} services · {} imports · {} rules · {} fields",
+        label("profile"),
+        info.services,
+        info.imports,
+        info.rules,
+        info.fields
+    );
+    println!(
+        "    {} {:#x}, {:#x}, {:#x}, {:#x}",
+        label("tls_rvas"),
+        info.tls[0],
+        info.tls[1],
+        info.tls[2],
+        info.tls[3]
+    );
+    println!(
+        "    {} decrypted 0x{:x} ({}) · dll_shift 0x{:x}",
+        label("image"),
+        info.decrypted_image_size,
+        fmt_bytes(info.decrypted_image_size),
+        info.dll_shift
+    );
 }
 
 fn main() {
@@ -2377,7 +2594,7 @@ fn main() {
         std::process::exit(2);
     }
     let fail = |msg: &str| -> ! {
-        eprintln!("{}", msg);
+        eprintln!("  {} {}", styled("error:", RED), msg);
         pause_if_standalone();
         std::process::exit(1);
     };
@@ -2397,13 +2614,8 @@ fn main() {
     let wall = Instant::now();
     const STAGES: usize = 9;
 
-    println!("orion_dumper  -  offline offset resolver");
-    println!("  image : {}", exe_path.display());
-    println!("  output: {}", out_dir);
-    println!("  targets: {} rva + {} layout = {}", 
-        K_STR_ROWS.len() + K_TABLE_ROWS.len() + K_CHAIN_ROWS.len() + K_PAT_ROWS.len(),
-        K_LAY_ROWS.len(),
-        K_STR_ROWS.len() + K_TABLE_ROWS.len() + K_CHAIN_ROWS.len() + K_PAT_ROWS.len() + K_LAY_ROWS.len());
+    let rva_total = K_STR_ROWS.len() + K_TABLE_ROWS.len() + K_CHAIN_ROWS.len() + K_PAT_ROWS.len();
+    print_header(exe_path, out_dir, &version, rva_total, K_LAY_ROWS.len());
 
     let st = Stage::begin(1, STAGES, "Loading image & parsing PE sections");
     let img = match load_image(exe_path) {
@@ -2796,7 +3008,7 @@ fn main() {
     let fflags = scan_fflags(&d.img, &b);
     let st = Stage::begin(9, STAGES, "Writing outputs");
     let elapsed_s = wall.elapsed().as_secs_f64();
-    if let Err(e) = write_outputs(
+    let hyperion_info = match write_outputs(
         out_dir,
         &names,
         &slots,
@@ -2809,11 +3021,12 @@ fn main() {
         &d.img,
         exe_path,
     ) {
-        fail(&format!("cannot write outputs: {}", e));
-    }
+        Ok(v) => v,
+        Err(e) => fail(&format!("cannot write outputs: {}", e)),
+    };
     let (struct_count, field_count, enc_count) = struct_stats(&struct_res.body);
     st.done(&format!(
-        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) + fflags.hpp ({}) -> {}",
+        "orion.json ({}) + offsets.hpp ({}) + structs.hpp ({} structs, {} offsets, {}/{} enc) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({}) -> {}",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
         struct_count,
@@ -2821,8 +3034,12 @@ fn main() {
         enc_count,
         enc_count,
         fflags.len(),
+        hyperion_info.services,
+        hyperion_info.imports,
+        fmt_bytes(hyperion_info.payload_size),
         out_dir
     ));
+    print_hyperion_info(&hyperion_info);
 
     let mut resolved = 0usize;
     let mut confirmed = 0usize;
@@ -2834,17 +3051,47 @@ fn main() {
             confirmed += 1;
         }
     }
+    let elapsed_total = wall.elapsed().as_secs_f64();
+    let total_ok = resolved + lay_ok;
+    let total_all = names.len() + K_LAY_ROWS.len();
     println!();
+    println!("  {}", styled(&"─".repeat(68), DIM));
     println!(
-        "completed in {:.2}s  |  rva {}/{} resolved, {} confirmed  |  layouts {}/{}  |  total {}/{}",
-        wall.elapsed().as_secs_f64(),
-        resolved,
-        names.len(),
-        confirmed,
-        lay_ok,
-        K_LAY_ROWS.len(),
-        resolved + lay_ok,
-        names.len() + K_LAY_ROWS.len()
+        "  {} {} {}",
+        styled("✓", GREEN),
+        styled("COMPLETED", GREEN),
+        styled(&format!("in {:.2}s", elapsed_total), DIM)
+    );
+    println!(
+        "    {} {} resolved  {}  {} confirmed",
+        styled(&format!("{:<7}", "rva"), DIM),
+        styled(
+            &format!("{}/{}", resolved, names.len()),
+            ratio_style(resolved, names.len())
+        ),
+        styled("·", DIM),
+        confirmed
+    );
+    println!(
+        "    {} {} resolved",
+        styled(&format!("{:<7}", "layouts"), DIM),
+        styled(
+            &format!("{}/{}", lay_ok, K_LAY_ROWS.len()),
+            ratio_style(lay_ok, K_LAY_ROWS.len())
+        )
+    );
+    println!(
+        "    {} {}",
+        styled(&format!("{:<7}", "total"), DIM),
+        styled(
+            &format!("{}/{}", total_ok, total_all),
+            ratio_style(total_ok, total_all)
+        )
+    );
+    println!(
+        "    {} {}",
+        styled(&format!("{:<7}", "output"), DIM),
+        out_dir
     );
     pause_if_standalone();
 }
