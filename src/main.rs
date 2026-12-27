@@ -5,12 +5,13 @@ mod orion_data;
 mod orion_signatures;
 mod orion_structs;
 mod hyperion;
+mod profile;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use orion_data::*;
 use orion_signatures::*;
 use orion_structs::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -480,11 +481,32 @@ struct SemHit {
     value: u64,
 }
 
+fn profile_valid_rva(d: &Dumper, v: u64) -> bool {
+    if v < 0x1000 || (v as usize) >= d.img.len() {
+        return false;
+    }
+    if v >= d.code_lo && v < d.code_hi {
+        return d.function_range(v).is_some() && decode_at(&d.img, v).is_some();
+    }
+    true
+}
+
+fn profile_valid_lay(d: &Dumper, v: u64) -> bool {
+    if v <= 0x10000 {
+        return true;
+    }
+    if v >= d.code_lo && v < d.code_hi {
+        return decode_at(&d.img, v).is_some();
+    }
+    v > 0 && (v as usize) < d.img.len()
+}
+
 fn semantic_candidates(
     d: &Dumper,
     mscan: &MaskScan,
     b: &Bounds,
     table: Option<(u64, usize)>,
+    skip_extra: &std::collections::HashSet<String>,
 ) -> Vec<SemHit> {
     let nr = K_SIG_ROWS.len();
     let nl = K_LAY_SIG_ROWS.len();
@@ -517,6 +539,9 @@ fn semantic_candidates(
         if r_qual_resolved.get(r.qual).copied().unwrap_or(false) {
             continue;
         }
+        if skip_extra.contains(r.qual) {
+            continue;
+        }
         if r.kind != 0 && r.kind != 4 {
             continue;
         }
@@ -531,6 +556,9 @@ fn semantic_candidates(
         }
         let r = &K_LAY_SIG_ROWS[i];
         if l_qual_resolved.get(r.qual).copied().unwrap_or(false) {
+            continue;
+        }
+        if skip_extra.contains(r.qual) {
             continue;
         }
         let toks = sem_pattern(r.off as usize, r.len as usize);
@@ -3972,6 +4000,8 @@ fn main() {
     };
     let client_build = hyperion::extract_client_build(&img);
     let version = version_tag(exe_path, &img);
+    let profile_dir = profile::default_dir();
+    let selected_profile = profile::nearest(&profile_dir, &version, &client_build, img.len() as u64);
     let default_out;
     let base_out = if pos.len() >= 2 {
         pos[1].as_str()
@@ -4100,7 +4130,20 @@ fn main() {
     let mut pb = Progress::new(d.img.len() as u64, progress_on);
     let mscan = scan_masked(&d, &mut pb);
     let table0 = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
-    let sem_hits = semantic_candidates(&d, &mscan, &b, table0);
+    let mut skip_profile_quals: HashSet<String> = HashSet::new();
+    if let Some((p, true)) = &selected_profile {
+        for (q, v) in &p.rva {
+            if profile_valid_rva(&d, *v) {
+                skip_profile_quals.insert(q.clone());
+            }
+        }
+        for (q, v) in &p.lay {
+            if profile_valid_lay(&d, *v) {
+                skip_profile_quals.insert(q.clone());
+            }
+        }
+    }
+    let sem_hits = semantic_candidates(&d, &mscan, &b, table0, &skip_profile_quals);
     let sig_r_hits = mscan
         .r_val
         .iter()
@@ -4362,6 +4405,18 @@ fn main() {
             }
         }
     }
+    let mut profile_l = 0usize;
+    if let Some((p, _)) = &selected_profile {
+        for (q, v) in &p.lay {
+            if let Some(&idx) = lay_idx.get(q.as_str()) {
+                if !lay_have[idx] && profile_valid_lay(&d, *v) {
+                    lay_val[idx] = *v;
+                    lay_have[idx] = true;
+                    profile_l += 1;
+                }
+            }
+        }
+    }
     let lay_ok = lay_have.iter().filter(|&&h| h).count();
 
     let mut text_fn: HashMap<&str, u64> = HashMap::new();
@@ -4457,14 +4512,80 @@ fn main() {
             wave_e += 1;
         }
     }
+    let mut profile_r = 0usize;
+    if let Some((p, _)) = &selected_profile {
+        for (q, v) in &p.rva {
+            if let Some(&at) = by_qual.get(q.as_str()) {
+                if slots[at].rva == 0 && profile_valid_rva(&d, *v) {
+                    slots[at].rva = *v;
+                    slots[at].refs = 1;
+                    slots[at].distinct = 1;
+                    slots[at].confirmed = false;
+                    profile_r += 1;
+                }
+            }
+        }
+    }
     let mut chain_ok = 0usize;
     for r in K_CHAIN_ROWS {
         if slots[by_qual[r.qual]].rva != 0 {
             chain_ok += 1;
         }
     }
+    let cur_profile = profile::Profile {
+        build: version.clone(),
+        client_build: client_build.clone(),
+        image_len: d.img.len() as u64,
+        code_lo,
+        code_hi,
+        rva: names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, q)| {
+                if slots[i].rva != 0 {
+                    Some((q.clone(), slots[i].rva))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+        lay: K_LAY_ROWS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                if lay_have[i] {
+                    Some((r.qual.to_string(), lay_val[i]))
+                } else {
+                    None
+                }
+            })
+            .collect(),
+    };
+    let saved_profile = cur_profile.save(&profile_dir).ok();
+    let profile_note = match (&selected_profile, &saved_profile) {
+        (Some((p, exact)), Some(path)) => format!(
+            "  profile {} {} (used r/l {}/{}, saved {})",
+            if *exact { "exact" } else { "nearest" },
+            p.build,
+            profile_r,
+            profile_l,
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("profile")
+        ),
+        (Some((p, exact)), None) => format!(
+            "  profile {} {} (used r/l {}/{})",
+            if *exact { "exact" } else { "nearest" },
+            p.build,
+            profile_r,
+            profile_l
+        ),
+        (None, Some(path)) => format!(
+            "  profile new (saved {})",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("profile")
+        ),
+        (None, None) => "  profile none".to_string(),
+    };
     st.done(&format!(
-        "strings {}/{}  table {}/{}  pattern {}/{}  rtti {}  sig-rva {}  chain {}/{}  sig-lay {}  layouts {}/{}",
+        "strings {}/{}  table {}/{}  pattern {}/{}  rtti {}  sig-rva {}  chain {}/{}  sig-lay {}  layouts {}/{}{}",
         wave_a,
         K_STR_ROWS.len(),
         wave_b,
@@ -4477,7 +4598,8 @@ fn main() {
         K_CHAIN_ROWS.len(),
         sig_l_ok,
         lay_ok,
-        K_LAY_ROWS.len()
+        K_LAY_ROWS.len(),
+        profile_note
     ));
 
     let fflags = scan_fflags(&d.img, &b);

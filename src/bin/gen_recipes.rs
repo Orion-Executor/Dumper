@@ -1,3 +1,6 @@
+#[path = "../profile.rs"]
+mod profile;
+
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use std::collections::{BTreeSet, HashMap};
 use std::env;
@@ -864,10 +867,136 @@ fn rs_str(s: &str) -> String {
     out
 }
 
+fn extract_client_build_min(b: &[u8]) -> String {
+    let lit: Vec<u8> = "FileVersion"
+        .encode_utf16()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memmem::find(&b[pos..], &lit) {
+        let mut p = pos + rel + lit.len();
+        while p < b.len() && b[p] == 0 {
+            p += 1;
+        }
+        let mut s = String::new();
+        while p + 1 < b.len() && b[p] >= 0x20 && b[p] <= 0x7e && b[p + 1] == 0 {
+            s.push(b[p] as char);
+            p += 2;
+        }
+        let v = s.replace(", ", ".");
+        let parts: Vec<&str> = v.split('.').collect();
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit()))
+        {
+            return v;
+        }
+        pos += rel + lit.len();
+    }
+    "0.0.0.0".to_string()
+}
+
+fn build_tag_from_path(exe: &Path, img: &[u8]) -> String {
+    let name = exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let bytes = name.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let st = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - st >= 16 {
+                return name[st..i].to_string();
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let cb = extract_client_build_min(img);
+    if cb != "0.0.0.0" {
+        cb
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn parse_resolved_json(text: &str) -> (Vec<(String, u64)>, Vec<(String, u64)>) {
+    let mut rva = Vec::new();
+    let mut lay = Vec::new();
+    for line in text.lines() {
+        let qmark = match line.find("\"qual\": \"") {
+            Some(v) => v + 9,
+            None => continue,
+        };
+        let qend = match line[qmark..].find('"') {
+            Some(v) => qmark + v,
+            None => continue,
+        };
+        let qual = line[qmark..qend].to_string();
+        if let Some(pos) = line.find("\"rva\": ") {
+            let rest = &line[pos + 7..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                if v != 0 {
+                    rva.push((qual, v));
+                }
+            }
+        } else if let Some(pos) = line.find("\"offset\": ") {
+            let rest = &line[pos + 10..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u64>() {
+                lay.push((qual, v));
+            }
+        }
+    }
+    (rva, lay)
+}
+
+fn profile_mode(args: &[String]) {
+    if args.len() < 4 {
+        eprintln!("usage: gen_recipes profile <image.exe> <orion.json> [out_dir]");
+        std::process::exit(2);
+    }
+    let img_path = Path::new(&args[2]);
+    let img = fs::read(img_path).expect("read image");
+    let json = fs::read_to_string(&args[3]).expect("read resolved json");
+    let out_dir = if args.len() >= 5 {
+        std::path::PathBuf::from(&args[4])
+    } else {
+        profile::default_dir()
+    };
+    let (code_lo, code_hi, _, _, _, _) = section_bounds(&img);
+    let (rva, lay) = parse_resolved_json(&json);
+    let p = profile::Profile {
+        build: build_tag_from_path(img_path, &img),
+        client_build: extract_client_build_min(&img),
+        image_len: img.len() as u64,
+        code_lo,
+        code_hi,
+        rva,
+        lay,
+    };
+    let path = p.save(&out_dir).expect("write profile");
+    eprintln!(
+        "profile {} R={} L={} -> {}",
+        p.file_name(),
+        p.rva.len(),
+        p.lay.len(),
+        path.display()
+    );
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "profile" {
+        profile_mode(&args);
+        return;
+    }
     if args.len() < 4 {
         eprintln!("usage: gen_recipes <image.exe> <spec.tsv> <out.rs>");
+        eprintln!("       gen_recipes profile <image.exe> <orion.json> [out_dir]");
         std::process::exit(2);
     }
     let img_path = &args[1];
