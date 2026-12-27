@@ -11,7 +11,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register}
 use orion_data::*;
 use orion_signatures::*;
 use orion_structs::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
@@ -479,26 +479,81 @@ struct SemHit {
     is_r: bool,
     qual: &'static str,
     value: u64,
+    full: i32,
+    expected: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RvaClass {
+    PdataStart,
+    FunctionEntry,
+    PdataInterior,
+    CodeUnlisted,
+    Data,
+    Invalid,
+}
+
+const MAX_LAY_OFFSET: u64 = 0x10_0000;
+
+fn classify_rva(d: &Dumper, v: u64) -> RvaClass {
+    if v < 0x1000 || v as usize >= d.img.len() {
+        return RvaClass::Invalid;
+    }
+    if v >= d.code_lo && v < d.code_hi {
+        if d.is_pdata_start(v) {
+            return RvaClass::PdataStart;
+        }
+        if d.is_function_entry(v) {
+            return RvaClass::FunctionEntry;
+        }
+        match d.function_range(v) {
+            Some((b, e)) if v >= b && v < e => RvaClass::PdataInterior,
+            _ => {
+                if decode_at(&d.img, v).is_some() {
+                    RvaClass::CodeUnlisted
+                } else {
+                    RvaClass::Invalid
+                }
+            }
+        }
+    } else {
+        RvaClass::Data
+    }
+}
+
+fn valid_target(d: &Dumper, v: u64) -> bool {
+    classify_rva(d, v) != RvaClass::Invalid
 }
 
 fn profile_valid_rva(d: &Dumper, v: u64) -> bool {
-    if v < 0x1000 || (v as usize) >= d.img.len() {
-        return false;
-    }
-    if v >= d.code_lo && v < d.code_hi {
-        return d.function_range(v).is_some() && decode_at(&d.img, v).is_some();
-    }
-    true
+    matches!(
+        classify_rva(d, v),
+        RvaClass::PdataStart | RvaClass::FunctionEntry | RvaClass::Data
+    )
 }
 
-fn profile_valid_lay(d: &Dumper, v: u64) -> bool {
-    if v <= 0x10000 {
-        return true;
+fn lay_sane(row: &LayRow, v: u64, img_len: u64) -> bool {
+    if row.kind == 2 {
+        v >= 0x1000 && v < img_len
+    } else {
+        v <= MAX_LAY_OFFSET
     }
-    if v >= d.code_lo && v < d.code_hi {
-        return decode_at(&d.img, v).is_some();
+}
+
+fn profile_valid_lay(d: &Dumper, row: &LayRow, v: u64) -> bool {
+    lay_sane(row, v, d.img.len() as u64)
+}
+
+fn semantic_rva_ok(d: &Dumper, h: &SemHit) -> bool {
+    match classify_rva(d, h.value) {
+        RvaClass::PdataStart | RvaClass::FunctionEntry | RvaClass::Data => true,
+        RvaClass::PdataInterior | RvaClass::CodeUnlisted => h.expected || h.full >= 4,
+        RvaClass::Invalid => false,
     }
-    v > 0 && (v as usize) < d.img.len()
+}
+
+fn semantic_lay_strong(h: &SemHit) -> bool {
+    h.expected || h.full >= 4
 }
 
 fn semantic_candidates(
@@ -506,7 +561,6 @@ fn semantic_candidates(
     mscan: &MaskScan,
     b: &Bounds,
     table: Option<(u64, usize)>,
-    skip_extra: &std::collections::HashSet<String>,
 ) -> Vec<SemHit> {
     let nr = K_SIG_ROWS.len();
     let nl = K_LAY_SIG_ROWS.len();
@@ -539,9 +593,6 @@ fn semantic_candidates(
         if r_qual_resolved.get(r.qual).copied().unwrap_or(false) {
             continue;
         }
-        if skip_extra.contains(r.qual) {
-            continue;
-        }
         if r.kind != 0 && r.kind != 4 {
             continue;
         }
@@ -556,9 +607,6 @@ fn semantic_candidates(
         }
         let r = &K_LAY_SIG_ROWS[i];
         if l_qual_resolved.get(r.qual).copied().unwrap_or(false) {
-            continue;
-        }
-        if skip_extra.contains(r.qual) {
             continue;
         }
         let toks = sem_pattern(r.off as usize, r.len as usize);
@@ -749,7 +797,13 @@ fn semantic_candidates(
                     continue;
                 }
             }
-            hits.push(SemHit { is_r: j.is_r, qual: row.qual, value: v });
+            hits.push(SemHit {
+                is_r: j.is_r,
+                qual: row.qual,
+                value: v,
+                full: best_full[ji],
+                expected: best_exp[ji],
+            });
         }
     }
     hits
@@ -3167,6 +3221,9 @@ struct StructRes {
     body: String,
     fields_ok: usize,
     fields_total: usize,
+    witness_ok: usize,
+    witness_total: usize,
+    witness_conflicts: usize,
     enc_ok: usize,
     enc_total: usize,
 }
@@ -3242,7 +3299,9 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
     }
 
     let mut wraw: Vec<Option<u32>> = vec![None; nw];
+    let mut whits: Vec<u16> = vec![0; nw];
     let mut wbad: Vec<bool> = vec![false; nw];
+    let mut wconflicts = 0usize;
     let mut esite: Vec<Option<u64>> = vec![None; ne];
     let mut ebad: Vec<bool> = vec![false; ne];
     let mut state = 0i32;
@@ -3272,19 +3331,24 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
                                 &K_WIT_MASK[off..off + plen],
                             ) {
                                 match decode_witness_disp(img, cand) {
-                                    Some(v) => {
+                                    Some(v) if (v as u64) <= MAX_LAY_OFFSET => {
                                         if let Some(prev) = wraw[ti] {
                                             if prev != v {
                                                 wbad[ti] = true;
                                                 wraw[ti] = None;
+                                                wconflicts += 1;
+                                            } else {
+                                                whits[ti] = whits[ti].saturating_add(1);
                                             }
                                         } else {
                                             wraw[ti] = Some(v);
+                                            whits[ti] = whits[ti].saturating_add(1);
                                         }
                                     }
-                                    None => {
+                                    _ => {
                                         wbad[ti] = true;
                                         wraw[ti] = None;
+                                        wconflicts += 1;
                                     }
                                 }
                             }
@@ -3352,9 +3416,11 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
                 None
             };
             if let Some(x) = v {
-                if x >= 0 {
+                if x >= 0 && (x as u64) <= MAX_LAY_OFFSET {
                     locals[i] = Some(x);
                     changed = true;
+                } else if r.kind == 2 || r.kind == 3 {
+                    wconflicts += 1;
                 }
             }
         }
@@ -3375,11 +3441,25 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
             }
         }
     }
+    let mut witness_ok = 0usize;
+    let mut witness_total = 0usize;
+    for i in 0..nw {
+        let r = &K_WIT_ROWS[i];
+        if r.kind == 1 || r.kind == 2 {
+            witness_total += 1;
+            if locals[i].is_some() && whits[i] > 0 {
+                witness_ok += 1;
+            }
+        }
+    }
     let (body, fsub, esub) = substitute_structs(&locals, &enc_by_tok);
     StructRes {
         body,
         fields_ok: fsub,
         fields_total: nw,
+        witness_ok,
+        witness_total,
+        witness_conflicts: wconflicts,
         enc_ok: esub,
         enc_total: ne,
     }
@@ -4130,20 +4210,7 @@ fn main() {
     let mut pb = Progress::new(d.img.len() as u64, progress_on);
     let mscan = scan_masked(&d, &mut pb);
     let table0 = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
-    let mut skip_profile_quals: HashSet<String> = HashSet::new();
-    if let Some((p, true)) = &selected_profile {
-        for (q, v) in &p.rva {
-            if profile_valid_rva(&d, *v) {
-                skip_profile_quals.insert(q.clone());
-            }
-        }
-        for (q, v) in &p.lay {
-            if profile_valid_lay(&d, *v) {
-                skip_profile_quals.insert(q.clone());
-            }
-        }
-    }
-    let sem_hits = semantic_candidates(&d, &mscan, &b, table0, &skip_profile_quals);
+    let sem_hits = semantic_candidates(&d, &mscan, &b, table0);
     let sig_r_hits = mscan
         .r_val
         .iter()
@@ -4159,13 +4226,16 @@ fn main() {
     let mut sp = Progress::new(d.img.len() as u64, progress_on);
     let struct_res = resolve_structs(&d, &mut sp);
     st.done(&format!(
-        "rva recipes {}/{}  layout recipes {}/{}  fields {}/{}  enc {}/{}",
+        "rva recipes {}/{}  layout recipes {}/{}  fields {}/{} (witness {}/{}, {} conflicts)  enc {}/{}",
         sig_r_hits,
         K_SIG_ROWS.len(),
         sig_l_hits,
         K_LAY_SIG_ROWS.len(),
         struct_res.fields_ok,
         struct_res.fields_total,
+        struct_res.witness_ok,
+        struct_res.witness_total,
+        struct_res.witness_conflicts,
         struct_res.enc_ok,
         struct_res.enc_total
     ));
@@ -4197,10 +4267,16 @@ fn main() {
         .map(|r| (r.text, r.mode, Some(r.qual)))
         .collect();
     let got = resolve_offsets_qual(&d, &a_rows);
+    let mut gate_r_rejected = 0usize;
     let mut wave_a = 0usize;
     for i in 0..K_STR_ROWS.len() {
         let at = by_qual[K_STR_ROWS[i].qual];
-        slots[at].rva = if got[i].distinct == 1 { got[i].rva } else { 0 };
+        let mut v = if got[i].distinct == 1 { got[i].rva } else { 0 };
+        if v != 0 && !valid_target(&d, v) {
+            v = 0;
+            gate_r_rejected += 1;
+        }
+        slots[at].rva = v;
         slots[at].refs = got[i].refs;
         slots[at].distinct = got[i].distinct;
         slots[at].confirmed = got[i].confirmed;
@@ -4223,7 +4299,10 @@ fn main() {
             continue;
         }
         let t = pos + r.delta as i64;
-        if t <= 0 {
+        if t <= 0 || !valid_target(&d, t as u64) {
+            if t > 0 {
+                gate_r_rejected += 1;
+            }
             continue;
         }
         slots[at].rva = t as u64;
@@ -4243,11 +4322,15 @@ fn main() {
             continue;
         }
         if let Some(v) = find_rtti_locator(&d.img, row.name) {
-            slots[at].rva = v;
-            slots[at].refs = 1;
-            slots[at].distinct = 1;
-            slots[at].confirmed = false;
-            sig_rtti_ok += 1;
+            if valid_target(&d, v) {
+                slots[at].rva = v;
+                slots[at].refs = 1;
+                slots[at].distinct = 1;
+                slots[at].confirmed = false;
+                sig_rtti_ok += 1;
+            } else {
+                gate_r_rejected += 1;
+            }
         }
     }
     let mut sig_r_ok = 0usize;
@@ -4265,6 +4348,10 @@ fn main() {
             None => continue,
         };
         if slots[at].rva != 0 {
+            continue;
+        }
+        if !valid_target(&d, v) {
+            gate_r_rejected += 1;
             continue;
         }
         slots[at].rva = v;
@@ -4319,6 +4406,10 @@ fn main() {
                     }
                 }
             };
+            if !valid_target(&d, v) {
+                gate_r_rejected += 1;
+                continue;
+            }
             slots[at].rva = v;
             slots[at].refs = 1;
             slots[at].distinct = 1;
@@ -4329,6 +4420,9 @@ fn main() {
     let n_lay = K_LAY_ROWS.len();
     let mut lay_val = vec![0u64; n_lay];
     let mut lay_have = vec![false; n_lay];
+    let mut lay_strong = vec![false; n_lay];
+    let mut lay_votes: Vec<HashMap<u64, u32>> = vec![HashMap::new(); n_lay];
+    let mut lay_rejected = 0usize;
     for i in 0..n_lay {
         let r = &K_LAY_ROWS[i];
         if r.pat_len == 0 || d.img.len() <= r.pat_len as usize {
@@ -4338,34 +4432,42 @@ fn main() {
         if at < 0 {
             continue;
         }
+        let mut cand: Option<u64> = None;
         if r.kind == 2 {
             let t = at + r.delta as i64;
             if t > 0 && (t as usize) < d.img.len() {
-                lay_val[i] = t as u64;
-                lay_have[i] = true;
+                cand = Some(t as u64);
             }
-            continue;
-        }
-        let ins_rva = at + r.delta as i64;
-        if ins_rva <= 0 || ins_rva as usize >= d.img.len() {
-            continue;
-        }
-        let ins = match decode_at(&d.img, ins_rva as u64) {
-            Some(v) => v,
-            None => continue,
-        };
-        for k in 0..ins.op_count() {
-            if r.kind == 0 && ins.op_kind(k) == OpKind::Memory && ins.memory_base() != Register::RIP {
-                lay_val[i] = ins.memory_displacement64();
-                lay_have[i] = true;
-                break;
-            }
-            if r.kind == 1 {
-                if let Ok(v) = ins.try_immediate(k) {
-                    lay_val[i] = v;
-                    lay_have[i] = true;
-                    break;
+        } else {
+            let ins_rva = at + r.delta as i64;
+            if ins_rva > 0 && (ins_rva as usize) < d.img.len() {
+                if let Some(ins) = decode_at(&d.img, ins_rva as u64) {
+                    for k in 0..ins.op_count() {
+                        if r.kind == 0
+                            && ins.op_kind(k) == OpKind::Memory
+                            && ins.memory_base() != Register::RIP
+                        {
+                            cand = Some(ins.memory_displacement64());
+                            break;
+                        }
+                        if r.kind == 1 {
+                            if let Ok(v) = ins.try_immediate(k) {
+                                cand = Some(v);
+                                break;
+                            }
+                        }
+                    }
                 }
+            }
+        }
+        if let Some(v) = cand {
+            if lay_sane(r, v, d.img.len() as u64) {
+                lay_val[i] = v;
+                lay_have[i] = true;
+                lay_strong[i] = true;
+                *lay_votes[i].entry(v).or_insert(0) += 2;
+            } else {
+                lay_rejected += 1;
             }
         }
     }
@@ -4387,33 +4489,86 @@ fn main() {
             Some(&i) => i,
             None => continue,
         };
-        if lay_have[idx] {
+        let lrow = &K_LAY_ROWS[idx];
+        if !lay_sane(lrow, v, d.img.len() as u64) {
+            lay_rejected += 1;
             continue;
         }
-        lay_val[idx] = v;
-        lay_have[idx] = true;
-        sig_l_ok += 1;
+        *lay_votes[idx].entry(v).or_insert(0) += 2;
+        if !lay_have[idx] {
+            lay_val[idx] = v;
+            lay_have[idx] = true;
+            lay_strong[idx] = true;
+            sig_l_ok += 1;
+        }
     }
     for h in &sem_hits {
         if h.is_r {
             continue;
         }
         if let Some(&idx) = lay_idx.get(h.qual) {
-            if !lay_have[idx] {
+            let row = &K_LAY_ROWS[idx];
+            if !lay_sane(row, h.value, d.img.len() as u64) {
+                lay_rejected += 1;
+                continue;
+            }
+            let weight = if semantic_lay_strong(h) { 2 } else { 1 };
+            *lay_votes[idx].entry(h.value).or_insert(0) += weight;
+            if !lay_have[idx] && weight >= 2 {
                 lay_val[idx] = h.value;
                 lay_have[idx] = true;
+                lay_strong[idx] = true;
             }
         }
     }
     let mut profile_l = 0usize;
+    let mut lay_profile_val: Vec<Option<u64>> = vec![None; n_lay];
     if let Some((p, _)) = &selected_profile {
         for (q, v) in &p.lay {
             if let Some(&idx) = lay_idx.get(q.as_str()) {
-                if !lay_have[idx] && profile_valid_lay(&d, *v) {
-                    lay_val[idx] = *v;
-                    lay_have[idx] = true;
+                let row = &K_LAY_ROWS[idx];
+                if lay_sane(row, *v, d.img.len() as u64) {
+                    *lay_votes[idx].entry(*v).or_insert(0) += 1;
+                    lay_profile_val[idx] = Some(*v);
+                } else {
+                    lay_rejected += 1;
+                }
+            }
+        }
+    }
+    for i in 0..n_lay {
+        let row = &K_LAY_ROWS[i];
+        if lay_have[i] && !lay_sane(row, lay_val[i], d.img.len() as u64) {
+            lay_have[i] = false;
+            lay_strong[i] = false;
+            lay_rejected += 1;
+        }
+        if lay_have[i] && !lay_strong[i] {
+            let weight = lay_votes[i].get(&lay_val[i]).copied().unwrap_or(0);
+            if weight < 2 {
+                lay_have[i] = false;
+                lay_rejected += 1;
+            }
+        }
+        if lay_have[i] && lay_profile_val[i] == Some(lay_val[i]) && !lay_strong[i] {
+            profile_l += 1;
+        }
+        if !lay_have[i] {
+            let mut best: Option<(u64, u32)> = None;
+            for (&v, &w) in &lay_votes[i] {
+                if w >= 2 && best.map(|(_, bw)| w > bw).unwrap_or(true) {
+                    best = Some((v, w));
+                }
+            }
+            if let Some((v, _)) = best {
+                lay_val[i] = v;
+                lay_have[i] = true;
+                lay_strong[i] = true;
+                if lay_profile_val[i] == Some(v) {
                     profile_l += 1;
                 }
+            } else if !lay_votes[i].is_empty() {
+                lay_rejected += 1;
             }
         }
     }
@@ -4465,6 +4620,10 @@ fn main() {
             if target == 0 {
                 continue;
             }
+            if !valid_target(&d, target) {
+                gate_r_rejected += 1;
+                continue;
+            }
             slots[at].rva = target;
             slots[at].refs = 1;
             slots[at].distinct = 1;
@@ -4481,6 +4640,10 @@ fn main() {
         }
         if let Some(&at) = by_qual.get(h.qual) {
             if slots[at].rva == 0 {
+                if !semantic_rva_ok(&d, h) {
+                    gate_r_rejected += 1;
+                    continue;
+                }
                 slots[at].rva = h.value;
                 slots[at].refs = 1;
                 slots[at].distinct = 1;
@@ -4505,24 +4668,53 @@ fn main() {
             continue;
         }
         if let Some(g) = find_name_table_ptr_fallback(&d, intern_rva) {
-            slots[at].rva = g;
-            slots[at].refs = 1;
-            slots[at].distinct = 1;
-            slots[at].confirmed = false;
-            wave_e += 1;
+            if valid_target(&d, g) {
+                slots[at].rva = g;
+                slots[at].refs = 1;
+                slots[at].distinct = 1;
+                slots[at].confirmed = false;
+                wave_e += 1;
+            } else {
+                gate_r_rejected += 1;
+            }
         }
     }
     let mut profile_r = 0usize;
     if let Some((p, _)) = &selected_profile {
         for (q, v) in &p.rva {
             if let Some(&at) = by_qual.get(q.as_str()) {
-                if slots[at].rva == 0 && profile_valid_rva(&d, *v) {
-                    slots[at].rva = *v;
-                    slots[at].refs = 1;
-                    slots[at].distinct = 1;
-                    slots[at].confirmed = false;
-                    profile_r += 1;
+                if slots[at].rva == 0 {
+                    if profile_valid_rva(&d, *v) {
+                        slots[at].rva = *v;
+                        slots[at].refs = 1;
+                        slots[at].distinct = 1;
+                        slots[at].confirmed = false;
+                        profile_r += 1;
+                    } else {
+                        gate_r_rejected += 1;
+                    }
                 }
+            }
+        }
+    }
+    let mut rva_starts = 0usize;
+    let mut rva_entries = 0usize;
+    let mut rva_interior = 0usize;
+    let mut rva_unlisted = 0usize;
+    let mut rva_data = 0usize;
+    for s in slots.iter_mut() {
+        if s.rva == 0 {
+            continue;
+        }
+        match classify_rva(&d, s.rva) {
+            RvaClass::PdataStart => rva_starts += 1,
+            RvaClass::FunctionEntry => rva_entries += 1,
+            RvaClass::PdataInterior => rva_interior += 1,
+            RvaClass::CodeUnlisted => rva_unlisted += 1,
+            RvaClass::Data => rva_data += 1,
+            RvaClass::Invalid => {
+                s.rva = 0;
+                gate_r_rejected += 1;
             }
         }
     }
@@ -4562,6 +4754,17 @@ fn main() {
             .collect(),
     };
     let saved_profile = cur_profile.save(&profile_dir).ok();
+    let gate_note = format!(
+        "  gate rva {} (pdata {} entry {} interior {} unlisted {} data {}, rejected {}) lay rejected {}",
+        rva_starts + rva_entries + rva_interior + rva_unlisted + rva_data,
+        rva_starts,
+        rva_entries,
+        rva_interior,
+        rva_unlisted,
+        rva_data,
+        gate_r_rejected,
+        lay_rejected
+    );
     let profile_note = match (&selected_profile, &saved_profile) {
         (Some((p, exact)), Some(path)) => format!(
             "  profile {} {} (used r/l {}/{}, saved {})",
@@ -4585,7 +4788,7 @@ fn main() {
         (None, None) => "  profile none".to_string(),
     };
     st.done(&format!(
-        "strings {}/{}  table {}/{}  pattern {}/{}  rtti {}  sig-rva {}  chain {}/{}  sig-lay {}  layouts {}/{}{}",
+        "strings {}/{}  table {}/{}  pattern {}/{}  rtti {}  sig-rva {}  chain {}/{}  sig-lay {}  layouts {}/{}{}{}",
         wave_a,
         K_STR_ROWS.len(),
         wave_b,
@@ -4599,6 +4802,7 @@ fn main() {
         sig_l_ok,
         lay_ok,
         K_LAY_ROWS.len(),
+        gate_note,
         profile_note
     ));
 
