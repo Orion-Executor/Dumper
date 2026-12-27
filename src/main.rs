@@ -260,6 +260,550 @@ fn table_resolve_candidate(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct SemTok {
+    mnem: u16,
+    ops: u32,
+    nops: u8,
+    detail: u64,
+    regs: u64,
+}
+
+fn sem_regs(ins: &Instruction) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut any = false;
+    for k in 0..ins.op_count().min(4) {
+        match ins.op_kind(k) {
+            OpKind::Register => {
+                any = true;
+                let r = ins.op_register(k) as u64;
+                h ^= r.wrapping_mul(0x9e3779b97f4a7c15);
+                h = h.rotate_left(17).wrapping_mul(0x100000001b3);
+            }
+            OpKind::Memory => {
+                any = true;
+                let base = ins.memory_base() as u64;
+                let index = ins.memory_index() as u64;
+                h ^= base.wrapping_mul(0x9e3779b97f4a7c15);
+                h = h.rotate_left(17).wrapping_mul(0x100000001b3);
+                h ^= index.wrapping_mul(0x94d049bb133111eb);
+                h = h.rotate_left(17).wrapping_mul(0x100000001b3);
+            }
+            _ => {}
+        }
+    }
+    if any {
+        h
+    } else {
+        0
+    }
+}
+
+fn sem_detail(ins: &Instruction) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for k in 0..ins.op_count().min(4) {
+        match ins.op_kind(k) {
+            OpKind::Memory => {
+                if ins.memory_base() != Register::RIP {
+                    let d = ins.memory_displacement64() as u64;
+                    h ^= d.wrapping_mul(0x9e3779b97f4a7c15);
+                    h = h.rotate_left(13).wrapping_mul(0x100000001b3);
+                }
+            }
+            OpKind::Immediate8
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64
+            | OpKind::Immediate16
+            | OpKind::Immediate32
+            | OpKind::Immediate32to64
+            | OpKind::Immediate64 => {
+                if let Ok(v) = ins.try_immediate(k) {
+                    h ^= (v as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                    h = h.rotate_left(13).wrapping_mul(0x100000001b3);
+                }
+            }
+            _ => {}
+        }
+    }
+    if h == 0xcbf29ce484222325u64 {
+        0
+    } else {
+        h
+    }
+}
+
+fn sem_op(ins: &Instruction, k: u32) -> u8 {
+    match ins.op_kind(k) {
+        OpKind::Register => {
+            let rv = ins.op_register(k) as u32;
+            if (1..=76).contains(&rv) {
+                1
+            } else {
+                2
+            }
+        }
+        OpKind::Memory => {
+            let base = ins.memory_base();
+            let bc = if base == Register::RIP {
+                1
+            } else if base == Register::RSP || base == Register::RBP {
+                2
+            } else if base == Register::None {
+                3
+            } else {
+                4
+            };
+            let ic = if ins.memory_index() != Register::None { 1 } else { 0 };
+            let ms = match ins.memory_size() as u32 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                4 => 3,
+                8 => 4,
+                10 => 5,
+                16 => 6,
+                _ => 7,
+            };
+            0x10 | (bc << 2) | ic | (ms << 4)
+        }
+        OpKind::Immediate8
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate32to64
+        | OpKind::Immediate64 => 0x80,
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => 0x81,
+        _ => 0x82,
+    }
+}
+
+fn sem_tok(ins: &Instruction) -> SemTok {
+    let n = ins.op_count().min(4);
+    let mut ops = 0u32;
+    for k in 0..n {
+        ops |= (sem_op(ins, k) as u32) << (k * 8);
+    }
+    SemTok {
+        mnem: ins.mnemonic() as u16,
+        ops,
+        nops: ins.op_count() as u8,
+        detail: sem_detail(ins),
+        regs: sem_regs(ins),
+    }
+}
+
+fn sem_pattern(off: usize, len: usize) -> Vec<SemTok> {
+    let mut out = Vec::new();
+    if off + len > K_SIG_BYTES.len() {
+        return out;
+    }
+    let mut dec = Decoder::with_ip(64, &K_SIG_BYTES[off..off + len], 0, DecoderOptions::NONE);
+    for _ in 0..96 {
+        let ins = dec.decode();
+        if ins.is_invalid() {
+            break;
+        }
+        if matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+            continue;
+        }
+        out.push(sem_tok(&ins));
+    }
+    out
+}
+
+fn sem_hash(toks: &[SemTok]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    toks.hash(&mut h);
+    h.finish()
+}
+
+fn sem_shape_eq(a: &SemTok, b: &SemTok) -> bool {
+    a.mnem == b.mnem && a.ops == b.ops && a.nops == b.nops
+}
+
+fn sem_compare(pat: &[SemTok], cand: &[SemTok]) -> (i32, i32, i32, i32) {
+    let n = pat.len().min(cand.len());
+    let mut w = 0i32;
+    let mut maxw = 0i32;
+    let mut full = 0i32;
+    let mut dm = 0i32;
+    for i in 0..n {
+        let ed = if pat[i].detail != 0 { 1 } else { 0 };
+        let er = if pat[i].regs != 0 { 1 } else { 0 };
+        maxw += 2 + ed + er;
+        if sem_shape_eq(&pat[i], &cand[i]) {
+            w += 2;
+            full += 1;
+            if ed != 0 && pat[i].detail == cand[i].detail {
+                w += 1;
+                dm += 1;
+            }
+            if er != 0 && pat[i].regs == cand[i].regs {
+                w += 1;
+                dm += 1;
+            }
+        } else if pat[i].mnem == cand[i].mnem {
+            w += 1;
+        }
+    }
+    (w, maxw, full, dm)
+}
+
+fn pattern_mem_disp(row: &SigRow) -> Option<u64> {
+    let off = row.off as usize;
+    let len = row.len as usize;
+    let d = row.delta;
+    if d < 0 || off + len > K_SIG_BYTES.len() || d as usize >= len {
+        return None;
+    }
+    let start = off + d as usize;
+    let mut dec = Decoder::with_ip(64, &K_SIG_BYTES[start..off + len], 0, DecoderOptions::NONE);
+    let ins = dec.decode();
+    if ins.is_invalid() {
+        return None;
+    }
+    for k in 0..ins.op_count() {
+        if ins.op_kind(k) == OpKind::Memory && ins.memory_base() != Register::RIP {
+            return Some(ins.memory_displacement64());
+        }
+    }
+    None
+}
+
+struct SemHit {
+    is_r: bool,
+    qual: &'static str,
+    value: u64,
+}
+
+fn semantic_candidates(
+    d: &Dumper,
+    mscan: &MaskScan,
+    b: &Bounds,
+    table: Option<(u64, usize)>,
+) -> Vec<SemHit> {
+    let nr = K_SIG_ROWS.len();
+    let nl = K_LAY_SIG_ROWS.len();
+    let debug = std::env::var("ORION_SEM_DEBUG").is_ok();
+    #[derive(Clone)]
+    struct Job {
+        is_r: bool,
+        idx: usize,
+        is_fn_start: bool,
+        toks: Vec<SemTok>,
+    }
+    let mut r_qual_resolved: HashMap<&str, bool> = HashMap::new();
+    for i in 0..nr {
+        if !mscan.r_conf[i] && mscan.r_val[i].is_some() {
+            r_qual_resolved.insert(K_SIG_ROWS[i].qual, true);
+        }
+    }
+    let mut l_qual_resolved: HashMap<&str, bool> = HashMap::new();
+    for i in 0..nl {
+        if !mscan.l_conf[i] && mscan.l_val[i].is_some() {
+            l_qual_resolved.insert(K_LAY_SIG_ROWS[i].qual, true);
+        }
+    }
+    let mut jobs: Vec<Job> = Vec::new();
+    for i in 0..nr {
+        if mscan.r_conf[i] || mscan.r_val[i].is_some() {
+            continue;
+        }
+        let r = &K_SIG_ROWS[i];
+        if r_qual_resolved.get(r.qual).copied().unwrap_or(false) {
+            continue;
+        }
+        if r.kind != 0 && r.kind != 4 {
+            continue;
+        }
+        let toks = sem_pattern(r.off as usize, r.len as usize);
+        if toks.len() >= 3 {
+            jobs.push(Job { is_r: true, idx: i, is_fn_start: r.kind == 0, toks });
+        }
+    }
+    for i in 0..nl {
+        if mscan.l_conf[i] || mscan.l_val[i].is_some() {
+            continue;
+        }
+        let r = &K_LAY_SIG_ROWS[i];
+        if l_qual_resolved.get(r.qual).copied().unwrap_or(false) {
+            continue;
+        }
+        let toks = sem_pattern(r.off as usize, r.len as usize);
+        if toks.len() >= 3 {
+            jobs.push(Job { is_r: false, idx: i, is_fn_start: false, toks });
+        }
+    }
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (ji, j) in jobs.iter().enumerate() {
+        let key = (j.toks[0].mnem as u64)
+            | ((j.toks[1].mnem as u64) << 16)
+            | ((j.toks[2].mnem as u64) << 32);
+        buckets.entry(key).or_default().push(ji);
+    }
+    let mut best_w = vec![0i32; jobs.len()];
+    let mut best_max = vec![1i32; jobs.len()];
+    let mut best_full = vec![0i32; jobs.len()];
+    let mut best_dm = vec![0i32; jobs.len()];
+    let mut best_exp = vec![false; jobs.len()];
+    let mut best_score = vec![0i32; jobs.len()];
+    let mut best_addr = vec![0u64; jobs.len()];
+    let expected_disp: Vec<Option<u64>> = jobs
+        .iter()
+        .map(|j| {
+            if j.is_r {
+                None
+            } else {
+                let row = &K_LAY_SIG_ROWS[j.idx];
+                if row.kind == 2 {
+                    pattern_mem_disp(row)
+                } else {
+                    None
+                }
+            }
+        })
+        .collect();
+
+    let mut starts: Vec<u64> = Vec::new();
+    if let Some((ts, tc)) = table {
+        for i in 0..tc {
+            if let Some(v) = table_entry_rva(&d.img, ts, i) {
+                if v >= d.code_lo && v < d.code_hi {
+                    starts.push(v);
+                }
+            }
+        }
+    }
+    let pdata_starts: Vec<u64> = d.func_table.iter().map(|x| x.0).collect();
+    let mut all_starts = starts;
+    all_starts.extend(pdata_starts);
+    all_starts.sort_unstable();
+    all_starts.dedup();
+
+    let mut toks: Vec<SemTok> = Vec::new();
+    let mut addrs: Vec<u64> = Vec::new();
+    let mut seen_fns: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    for &st in &all_starts {
+        if st < d.code_lo || st >= d.code_hi || !seen_fns.insert(st) {
+            continue;
+        }
+        let (fb, fe) = match d.function_range(st) {
+            Some((x, y)) => (x, y),
+            None => (st, st + d.function_size(st, 0x40000)),
+        };
+        let eb = (fe as usize).min(d.img.len());
+        let sb = (fb as usize).min(eb);
+        if sb >= eb {
+            continue;
+        }
+        toks.clear();
+        addrs.clear();
+        let mut dec = Decoder::with_ip(64, &d.img[sb..eb], fb, DecoderOptions::NONE);
+        for _ in 0..16384 {
+            let ins = dec.decode();
+            if ins.is_invalid() {
+                break;
+            }
+            if matches!(ins.mnemonic(), Mnemonic::Int3 | Mnemonic::Nop) {
+                continue;
+            }
+            addrs.push(ins.ip());
+            toks.push(sem_tok(&ins));
+        }
+        for i in 0..toks.len() {
+            if i + 3 > toks.len() {
+                break;
+            }
+            let key = (toks[i].mnem as u64)
+                | ((toks[i + 1].mnem as u64) << 16)
+                | ((toks[i + 2].mnem as u64) << 32);
+            if let Some(list) = buckets.get(&key) {
+                for &ji in list {
+                    let j = &jobs[ji];
+                    let plen = j.toks.len();
+                    if i + plen > toks.len() {
+                        continue;
+                    }
+                    let (w, maxw, full, dm) = sem_compare(&j.toks, &toks[i..i + plen]);
+                    let mut exp = false;
+                    let mut near_bonus = 0i32;
+                    if let Some(e) = expected_disp[ji] {
+                        let row = &K_LAY_SIG_ROWS[j.idx];
+                        if let Some(v) = eval_sig(d, addrs[i] as usize, row) {
+                            if v == e {
+                                exp = true;
+                                near_bonus = 200;
+                            } else {
+                                let dist = (v as i64 - e as i64).unsigned_abs();
+                                near_bonus = if dist <= 0x40 {
+                                    120
+                                } else if dist <= 0x400 {
+                                    80
+                                } else if dist <= 0x4000 {
+                                    40
+                                } else {
+                                    0
+                                };
+                            }
+                        }
+                    }
+                    let ratio = w * 1000 / maxw.max(1);
+                    let start_bonus = if j.is_fn_start && i == 0 { 50 } else { 0 };
+                    let score = ratio + start_bonus + near_bonus;
+                    let key = (exp, score, dm, full);
+                    let old = (best_exp[ji], best_score[ji], best_dm[ji], best_full[ji]);
+                    if key > old {
+                        best_w[ji] = w;
+                        best_max[ji] = maxw;
+                        best_full[ji] = full;
+                        best_dm[ji] = dm;
+                        best_exp[ji] = exp;
+                        best_score[ji] = score;
+                        best_addr[ji] = addrs[i];
+                    }
+                }
+            }
+        }
+    }
+    if debug {
+        for (ji, j) in jobs.iter().enumerate() {
+            let ratio = best_w[ji] * 1000 / best_max[ji].max(1);
+            if best_addr[ji] != 0 {
+                let q = if j.is_r { K_SIG_ROWS[j.idx].qual } else { K_LAY_SIG_ROWS[j.idx].qual };
+                eprintln!(
+                    "sem_cand {} r={} idx={} n={} ratio={} score={} full={} dm={} exp={} addr={:x}",
+                    q,
+                    j.is_r,
+                    j.idx,
+                    j.toks.len(),
+                    ratio,
+                    best_score[ji],
+                    best_full[ji],
+                    best_dm[ji],
+                    best_exp[ji],
+                    best_addr[ji]
+                );
+            }
+        }
+    }
+    let _ = b;
+    let mut hits: Vec<SemHit> = Vec::new();
+    for (ji, j) in jobs.iter().enumerate() {
+        let ratio = best_w[ji] * 1000 / best_max[ji].max(1);
+        if !j.is_r {
+            if expected_disp[ji].is_some() {
+                if !best_exp[ji]
+                    && (ratio < 780 || best_full[ji] < 4 || j.toks.len() < 4)
+                {
+                    continue;
+                }
+            } else if ratio < 650 || (best_full[ji] < 4 && j.toks.len() >= 6) {
+                continue;
+            }
+        } else if ratio < 720 || (best_full[ji] < 4 && j.toks.len() >= 6) {
+            continue;
+        }
+        let addr = best_addr[ji];
+        if addr == 0 {
+            continue;
+        }
+        let row = if j.is_r { &K_SIG_ROWS[j.idx] } else { &K_LAY_SIG_ROWS[j.idx] };
+        if let Some(v) = eval_sig(d, addr as usize, row) {
+            if let Some(e) = expected_disp[ji] {
+                if v != e && best_exp[ji] {
+                    continue;
+                }
+            }
+            hits.push(SemHit { is_r: j.is_r, qual: row.qual, value: v });
+        }
+    }
+    hits
+}
+
+fn find_name_table_ptr_fallback(d: &Dumper, intern_rva: u64) -> Option<u64> {
+    let lo = d.code_lo as usize;
+    let hi = (d.code_hi as usize).min(d.img.len());
+    if lo + 16 >= hi || intern_rva == 0 {
+        return None;
+    }
+    let mut call_globals: Vec<u64> = Vec::with_capacity(4);
+    for pos in (lo + 7)..(hi.saturating_sub(5)) {
+        if d.img[pos] != 0xE8 {
+            continue;
+        }
+        let rel = i32::from_le_bytes([
+            d.img[pos + 1],
+            d.img[pos + 2],
+            d.img[pos + 3],
+            d.img[pos + 4],
+        ]) as i64;
+        if (pos as i64 + 5 + rel) as u64 != intern_rva {
+            continue;
+        }
+        let lea = pos - 7;
+        if d.img[lea] == 0x48
+            && d.img[lea + 1] == 0x8D
+            && d.img[lea + 2] == 0x0D
+        {
+            let disp = i32::from_le_bytes([
+                d.img[lea + 3],
+                d.img[lea + 4],
+                d.img[lea + 5],
+                d.img[lea + 6],
+            ]) as i64;
+            let g = pos as i64 + disp;
+            if g > 0 && (g as usize) < d.img.len() {
+                call_globals.push(g as u64);
+            }
+        }
+    }
+    if call_globals.is_empty() {
+        return None;
+    }
+    for pos in lo..hi.saturating_sub(20) {
+        if d.img[pos] != 0x0F
+            || d.img[pos + 1] != 0x57
+            || d.img[pos + 2] != 0xC9
+            || d.img[pos + 3] != 0x66
+            || d.img[pos + 4] != 0x0F
+            || d.img[pos + 5] != 0x7F
+            || d.img[pos + 6] != 0x0D
+        {
+            continue;
+        }
+        if d.img[pos + 11] != 0x48
+            || d.img[pos + 12] != 0x89
+            || d.img[pos + 13] != 0x35
+            || d.img[pos + 18] != 0x89
+            || d.img[pos + 19] != 0x35
+        {
+            continue;
+        }
+        let disp = i32::from_le_bytes([
+            d.img[pos + 7],
+            d.img[pos + 8],
+            d.img[pos + 9],
+            d.img[pos + 10],
+        ]) as i64;
+        let first_store = (pos + 11) as i64 + disp;
+        if first_store <= 0 {
+            continue;
+        }
+        let g = first_store as u64 + 0x40;
+        if call_globals.contains(&g) {
+            return Some(g);
+        }
+    }
+    None
+}
+
 fn mem_rank(base: Register) -> i32 {
     if base == Register::RIP {
         0
@@ -3555,6 +4099,8 @@ fn main() {
     let st = Stage::begin(7, STAGES, "Scanning masked signatures");
     let mut pb = Progress::new(d.img.len() as u64, progress_on);
     let mscan = scan_masked(&d, &mut pb);
+    let table0 = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
+    let sem_hits = semantic_candidates(&d, &mscan, &b, table0);
     let sig_r_hits = mscan
         .r_val
         .iter()
@@ -3619,7 +4165,7 @@ fn main() {
             wave_a += 1;
         }
     }
-    let table = find_sorted_table(&d.img, b.rdata_lo, b.rdata_hi, code_lo, code_hi, &d.func_table);
+    let table = table0;
     let mut wave_b = 0usize;
     let n_pat = K_PAT_ROWS.len();
     let mut wave_e = 0usize;
@@ -3643,6 +4189,7 @@ fn main() {
         slots[at].confirmed = false;
         wave_e += 1;
     }
+
     let mut sig_rtti_ok = 0usize;
     for row in K_RTTI_ROWS {
         let at = match by_qual.get(row.qual) {
@@ -3804,6 +4351,17 @@ fn main() {
         lay_have[idx] = true;
         sig_l_ok += 1;
     }
+    for h in &sem_hits {
+        if h.is_r {
+            continue;
+        }
+        if let Some(&idx) = lay_idx.get(h.qual) {
+            if !lay_have[idx] {
+                lay_val[idx] = h.value;
+                lay_have[idx] = true;
+            }
+        }
+    }
     let lay_ok = lay_have.iter().filter(|&&h| h).count();
 
     let mut text_fn: HashMap<&str, u64> = HashMap::new();
@@ -3860,6 +4418,43 @@ fn main() {
         }
         if !changed {
             break;
+        }
+    }
+    for h in &sem_hits {
+        if !h.is_r {
+            continue;
+        }
+        if let Some(&at) = by_qual.get(h.qual) {
+            if slots[at].rva == 0 {
+                slots[at].rva = h.value;
+                slots[at].refs = 1;
+                slots[at].distinct = 1;
+                slots[at].confirmed = false;
+            }
+        }
+    }
+    for r in K_PAT_ROWS {
+        if r.qual != "Orion::Instance::NameTablePtr" {
+            continue;
+        }
+        let at = by_qual[r.qual];
+        if slots[at].rva != 0 {
+            continue;
+        }
+        let intern_at = match by_qual.get("Orion::Instance::InternName") {
+            Some(&x) => x,
+            None => continue,
+        };
+        let intern_rva = slots[intern_at].rva;
+        if intern_rva == 0 {
+            continue;
+        }
+        if let Some(g) = find_name_table_ptr_fallback(&d, intern_rva) {
+            slots[at].rva = g;
+            slots[at].refs = 1;
+            slots[at].distinct = 1;
+            slots[at].confirmed = false;
+            wave_e += 1;
         }
     }
     let mut chain_ok = 0usize;
