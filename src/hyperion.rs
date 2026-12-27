@@ -524,10 +524,15 @@ fn load_matching_dll(exe_path: &Path, client_build: &str, version: &str, packed_
     None
 }
 
-fn find_payload_bin(exe_path: &Path, img: &[u8], text_len: usize, unwind_count: u64, pdata_rva: usize, pdata_len: usize) -> Option<Vec<u8>> {
+fn find_payload_bin(exe_path: &Path, img: &[u8], text_len: usize, unwind_count: u64, pdata_rva: usize, pdata_len: usize, client_build: &str, version: &str) -> Option<Vec<u8>> {
     let mut cands = vec![PathBuf::from("payload.bin")];
     if let Some(p) = exe_path.parent() {
         cands.push(p.join("payload.bin"));
+    }
+    for p in companion_candidates(exe_path, "payload.bin", client_build, version) {
+        if !cands.contains(&p) {
+            cands.push(p);
+        }
     }
     let need = text_len + 8 + unwind_count as usize * 12;
     for p in cands {
@@ -1036,7 +1041,20 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let restored_entry = raw_meta.ep;
     let text_rva = text_sec.va;
     let unwind_rva = raw_meta.size_of_image.saturating_sub(0x2000);
-    let decrypted_image_size = if dll.is_some() { dll_shift + 0x1149000 } else { raw_meta.size_of_image };
+    let decrypted_image_size = match dll.as_ref() {
+        Some((dm, _)) => {
+            let last_end = dm
+                .sections
+                .iter()
+                .filter(|s| s.name != ".rsrc" && s.name != ".reloc")
+                .map(|s| (s.va as u64).saturating_add(s.vsize as u64))
+                .max()
+                .unwrap_or(0);
+            let padded = (last_end + 0x8000 + 0xfff) & !0xfff;
+            dll_shift.wrapping_add(padded as u32)
+        }
+        None => raw_meta.size_of_image,
+    };
 
     let k_yara = find_sig_name(img, text_start, text_end, "kYara");
     let k_yara_in = find_sig_name(img, text_start, text_end, "kYaraIn");
@@ -1121,7 +1139,7 @@ fn write_hyperion(out_dir: &str, exe_path: &Path, img: &[u8], version: &str, ela
     let dll_ref = dll.as_ref().map(|(m, b)| (m, b.as_slice()));
     let imports = build_imports(img, &raw_meta, dll_ref, dll_shift, &sysmap, &mut sys_imports);
 
-    let payload_sha = if let Some(pb) = find_payload_bin(exe_path, img, text_bytes as usize, unwind_count as u64, pdata_rva, exe_count as usize * 12) {
+    let payload_sha = if let Some(pb) = find_payload_bin(exe_path, img, text_bytes as usize, unwind_count as u64, pdata_rva, exe_count as usize * 12, &client_build, version) {
         sha256_hex(&pb)
     } else if version == "52ce6b53b208434f" {
         "70b801a28fa17eca0d22de08ab13d4cf8b847ccb460c0d80770e190ac97e6baf".to_string()
