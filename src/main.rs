@@ -2544,10 +2544,10 @@ fn usage(prog: &str) {
     eprintln!("  --no-stock    skip integrity patch recovery from a stock loader");
     eprintln!();
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
-    eprintln!("dragging a .dll writes patches.hpp next to the dll");
+    eprintln!("dragging a .dll writes patches.h next to the dll");
     eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, encryptions.hpp,");
     eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp, payload.bin,");
-    eprintln!("       patches.hpp");
+    eprintln!("       patches.h");
 }
 
 fn print_banner(subtitle: &str) {
@@ -2758,7 +2758,7 @@ fn main() {
             default_dll_out = base.to_path_buf();
             &default_dll_out
         };
-        let patch_path = dll_out.join("patches.hpp");
+        let patch_path = dll_out.join("patches.h");
         print_integrity_header(exe_path, &patch_path, &version);
         const DLL_STAGES: usize = 3;
         let st = Stage::begin_at(1, DLL_STAGES, "Extracting .byfron payload", wall);
@@ -2794,10 +2794,12 @@ fn main() {
         st.done(&scan_detail);
 
         let elapsed_s = wall.elapsed().as_secs_f64();
+        let roblox_version = integrity::client_version(exe_path, &version);
         let st = Stage::begin(3, DLL_STAGES, "Writing outputs");
         let patch_path = match integrity::write_artifacts(
             dll_out,
             &version,
+            &roblox_version,
             elapsed_s,
             K_HPP_LINK,
             true,
@@ -2807,7 +2809,7 @@ fn main() {
             Err(e) => fail(&format!("cannot write outputs: {}", e)),
         };
         st.done(&format!(
-            "patches.hpp ({} patches) -> {}",
+            "patches.h ({} patches) -> {}",
             result.total(),
             dll_out.display()
         ));
@@ -3320,7 +3322,7 @@ fn main() {
         fmt_bytes(hyperion_info.payload_size),
     );
     if let Some(info) = &integrity_info {
-        done_line.push_str(&format!(" + patches.hpp ({} patches)", info.total));
+        done_line.push_str(&format!(" + patches.h ({} patches)", info.total));
     }
     done_line.push_str(&format!(" -> {}", out_dir));
     st.done(&done_line);

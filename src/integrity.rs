@@ -668,149 +668,173 @@ fn hex_rva(rva: u32) -> String {
     format!("0x{:X}", rva)
 }
 
-fn bytes_inline(bytes: &[u8]) -> String {
-    let mut out = String::from("{ ");
-    for (i, b) in bytes.iter().enumerate() {
-        if i != 0 {
-            out.push_str(", ");
+fn hex16_in(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_hexdigit() {
+            let st = i;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - st >= 16 {
+                return s.get(st..st + 16);
+            }
+        } else {
+            i += 1;
         }
-        out.push_str(&format!("0x{:02X}", b));
     }
-    out.push_str(" }");
-    out
+    None
 }
 
-struct HeaderGroup {
-    comment: &'static str,
-    entries: Vec<(u32, Vec<u8>, Option<&'static str>)>,
+pub fn client_version(input: &Path, fallback: &str) -> String {
+    if let Some(name) = input.file_name().and_then(|s| s.to_str()) {
+        if let Some(h) = hex16_in(name) {
+            return format!("version-{}", h);
+        }
+    }
+    for anc in input.ancestors().skip(1) {
+        if let Some(name) = anc.file_name().and_then(|s| s.to_str()) {
+            if let Some(h) = hex16_in(name) {
+                return format!("version-{}", h);
+            }
+        }
+    }
+    let fb = fallback.strip_prefix("version-").unwrap_or(fallback);
+    format!("version-{}", fb)
 }
 
-fn add_site_group(
-    groups: &mut Vec<HeaderGroup>,
-    comment: &'static str,
-    sites: &BTreeSet<u32>,
-    bytes: &[u8],
-) {
-    let entries = sites
-        .iter()
-        .map(|&rva| (rva, bytes.to_vec(), None))
-        .collect();
-    groups.push(HeaderGroup { comment, entries });
+fn push_rva_vec(os: &mut String, name: &str, sites: &BTreeSet<u32>) {
+    if sites.is_empty() {
+        os.push_str(&format!(
+            "    inline const std::vector<uintptr_t> {} = {{}};\n",
+            name
+        ));
+        return;
+    }
+    os.push_str(&format!(
+        "    inline const std::vector<uintptr_t> {} = {{\n",
+        name
+    ));
+    let vals: Vec<String> = sites.iter().map(|rva| hex_rva(*rva)).collect();
+    for (i, chunk) in vals.chunks(10).enumerate() {
+        os.push_str("        ");
+        os.push_str(&chunk.join(", "));
+        if (i + 1) * 10 < vals.len() {
+            os.push(',');
+        }
+        os.push('\n');
+    }
+    os.push_str("    };\n");
 }
 
-fn build_header(s: &ScanSets) -> String {
-    let cfg_bytes = vec![0xFF, 0xE0, 0xC3];
-    let remap_bytes = vec![0x90, 0xE9];
-    let external_bytes = vec![0x31, 0xC0];
-    let loadlib_bytes = vec![0xC3];
-    let sigcheck_bytes = vec![0x41, 0xB3, 0x01, 0x90, 0x90, 0x90, 0x90, 0x90];
-    let ntsection_bytes = vec![0x90, 0xE9];
-    let whitelist_bytes = vec![0x90, 0xE9];
-    let console_bytes = vec![0x38, 0xC9, 0x90, 0x90, 0x90];
-    let yara_bytes = vec![0x90, 0x90];
-    let proc_bytes = vec![0x90, 0x90, 0x90];
-    let tramp_bytes = vec![0xEB];
-    let integrity_bytes = vec![0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
-    let static_bytes = vec![0xEB];
+fn push_bytes_vec(os: &mut String, name: &str, bytes: &[u8]) {
+    let vals: Vec<String> = bytes.iter().map(|b| format!("0x{:02X}", b)).collect();
+    os.push_str(&format!(
+        "    inline const std::vector<uint8_t> {} = {{ {} }};\n",
+        name,
+        vals.join(", ")
+    ));
+}
 
-    let mut groups: Vec<HeaderGroup> = Vec::new();
-    add_site_group(&mut groups, "Control Flow Guard", &s.cfg, &cfg_bytes);
-    add_site_group(&mut groups, "Remap Check", &s.remap, &remap_bytes);
-    add_site_group(
-        &mut groups,
-        "NtCreateThreadEx for External Checks",
-        &s.external,
-        &external_bytes,
-    );
-
-    let mut load_group = HeaderGroup {
-        comment: "LoadLibrary",
-        entries: Vec::new(),
-    };
-    if let Some(&rva) = s.loadlib.iter().next() {
-        load_group
-            .entries
-            .push((rva, loadlib_bytes.clone(), Some("Load Intercept")));
-    }
-    if let Some(&rva) = s.sigcheck.iter().next() {
-        load_group
-            .entries
-            .push((rva, sigcheck_bytes.clone(), Some("Signature Check")));
-    }
-    if let Some(&rva) = s.ntsection.iter().next() {
-        load_group
-            .entries
-            .push((rva, ntsection_bytes.clone(), Some("NtCreateSection Block")));
-    }
-    groups.push(load_group);
-
-    add_site_group(&mut groups, "Whitelist Check", &s.whitelist, &whitelist_bytes);
-    add_site_group(&mut groups, "Console Check", &s.console_check, &console_bytes);
-    add_site_group(&mut groups, "Yara Caller", &s.yara, &yara_bytes);
-    add_site_group(&mut groups, "Process Scan", &s.procscan, &proc_bytes);
-    add_site_group(
-        &mut groups,
-        "Trampolines Integrity Check",
-        &s.trampoline,
-        &tramp_bytes,
-    );
-    add_site_group(
-        &mut groups,
-        "Integrity Checks",
-        &s.integrity,
-        &integrity_bytes,
-    );
-    add_site_group(&mut groups, "Static Checks", &s.statics, &static_bytes);
-
+fn build_header(s: &ScanSets, roblox_version: &str) -> String {
     let mut os = String::new();
     os.push_str("#pragma once\n\n");
     os.push_str("#include <cstdint>\n");
     os.push_str("#include <vector>\n\n");
-    os.push_str("struct PatchInformation\n{\n");
-    os.push_str("    uint32_t rva;\n");
+    os.push_str("struct Patch {\n");
+    os.push_str("    std::vector<uintptr_t> rvas;\n");
     os.push_str("    std::vector<uint8_t> bytes;\n");
     os.push_str("};\n\n");
-    os.push_str("inline PatchInformation Patches[] = {\n");
+    os.push_str("// All credits for the patches is from leaf\n\n");
+    os.push_str("namespace Update {\n");
+    os.push_str("    // Roblox client build these patches were made for. Bump this together with\n");
+    os.push_str("    // the RVA blocks below; injection refuses to run on any other build.\n");
+    os.push_str(&format!(
+        "    inline constexpr const char* RobloxVersion = \"{}\";\n",
+        roblox_version
+    ));
 
-    let mut first_group = true;
-    for g in &groups {
-        if g.entries.is_empty() {
-            continue;
-        }
-        if !first_group {
-            os.push('\n');
-        }
-        first_group = false;
-        os.push_str("    // ");
-        os.push_str(g.comment);
-        os.push('\n');
-        for (rva, bytes, trailing) in &g.entries {
-            os.push_str(&format!(
-                "    {{ {}, {} }}",
-                hex_rva(*rva),
-                bytes_inline(bytes)
-            ));
-            os.push(',');
-            if let Some(t) = trailing {
-                os.push_str(" // ");
-                os.push_str(t);
-            }
-            os.push('\n');
-        }
-    }
-    os.push_str("};\n");
+    os.push_str("\n    // Control Flow Guard\n");
+    push_rva_vec(&mut os, "cfg", &s.cfg);
+    os.push_str("\n    // Remap Check\n");
+    push_rva_vec(&mut os, "remap_patch", &s.remap);
+    os.push_str("\n    // NtCreateThreadEx for External Checks\n");
+    push_rva_vec(&mut os, "external_check", &s.external);
+    os.push_str("\n    // LoadLibrary\n");
+    push_rva_vec(&mut os, "dll_intercept", &s.loadlib);
+    push_rva_vec(&mut os, "dll_sig_check", &s.sigcheck);
+    push_rva_vec(&mut os, "nt_section_block", &s.ntsection);
+    os.push_str("\n    // Whitelist Check\n");
+    push_rva_vec(&mut os, "whitelist_check", &s.whitelist);
+    os.push_str("\n    // Console Check\n");
+    push_rva_vec(&mut os, "console_check", &s.console_check);
+    os.push_str("\n    // Yara Caller\n");
+    push_rva_vec(&mut os, "yara_caller", &s.yara);
+    os.push_str("\n    // Process Scan\n");
+    push_rva_vec(&mut os, "process_scan", &s.procscan);
+    os.push_str("\n    // Trampolines Integrity Check\n");
+    push_rva_vec(&mut os, "trampolines_check", &s.trampoline);
+    os.push_str("\n    // Integrity Checks\n");
+    push_rva_vec(&mut os, "nop_6bytes", &s.integrity);
+    os.push_str("\n    // Static Checks\n");
+    push_rva_vec(&mut os, "jmp_short_eb", &s.statics);
+
+    os.push_str("\n    // Patch byte sets\n");
+    push_bytes_vec(&mut os, "bytes_cfg", &[0xFF, 0xE0, 0xC3]);
+    push_bytes_vec(&mut os, "bytes_jmp_far", &[0x90, 0xE9]);
+    push_bytes_vec(&mut os, "bytes_xor_eax", &[0x31, 0xC0]);
+    push_bytes_vec(&mut os, "bytes_ret", &[0xC3]);
+    push_bytes_vec(
+        &mut os,
+        "bytes_sig_check",
+        &[0x41, 0xB3, 0x01, 0x90, 0x90, 0x90, 0x90, 0x90],
+    );
+    push_bytes_vec(
+        &mut os,
+        "bytes_console_check",
+        &[0x38, 0xC9, 0x90, 0x90, 0x90],
+    );
+    push_bytes_vec(&mut os, "bytes_nop_2b", &[0x90, 0x90]);
+    push_bytes_vec(&mut os, "bytes_nop_3b", &[0x90, 0x90, 0x90]);
+    push_bytes_vec(
+        &mut os,
+        "bytes_nop_6b",
+        &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90],
+    );
+    push_bytes_vec(&mut os, "bytes_jmp_short", &[0xEB]);
+    os.push_str("}\n\n");
+
+    os.push_str("inline std::vector<Patch> GetPatches() {\n");
+    os.push_str("    return {\n");
+    os.push_str("        { Update::cfg, Update::bytes_cfg },\n");
+    os.push_str("        { Update::remap_patch, Update::bytes_jmp_far },\n");
+    os.push_str("        { Update::external_check, Update::bytes_xor_eax },\n");
+    os.push_str("        { Update::dll_intercept, Update::bytes_ret },\n");
+    os.push_str("        { Update::dll_sig_check, Update::bytes_sig_check },\n");
+    os.push_str("        { Update::nt_section_block, Update::bytes_jmp_far },\n");
+    os.push_str("        { Update::whitelist_check, Update::bytes_jmp_far },\n");
+    os.push_str("        { Update::console_check, Update::bytes_console_check },\n");
+    os.push_str("        { Update::yara_caller, Update::bytes_nop_2b },\n");
+    os.push_str("        { Update::process_scan, Update::bytes_nop_3b },\n");
+    os.push_str("        { Update::trampolines_check, Update::bytes_jmp_short },\n");
+    os.push_str("        { Update::nop_6bytes, Update::bytes_nop_6b },\n");
+    os.push_str("        { Update::jmp_short_eb, Update::bytes_jmp_short }\n");
+    os.push_str("    };\n");
+    os.push_str("}\n");
     os
 }
 
 pub fn write_artifacts(
     out_dir: &Path,
     version: &str,
+    roblox_version: &str,
     elapsed: f64,
     link: &str,
     banner: bool,
     result: &ScanSets,
 ) -> Result<PathBuf, String> {
-    let body = build_header(result);
+    let body = build_header(result, roblox_version);
     let header = if banner {
         format!(
             "// Orion Dumper - {} - {} patches - {:.2}s | {}\n{}",
@@ -823,7 +847,7 @@ pub fn write_artifacts(
     } else {
         body
     };
-    let hpp_path = out_dir.join("patches.hpp");
+    let hpp_path = out_dir.join("patches.h");
     fs::write(&hpp_path, header.as_bytes())
         .map_err(|e| format!("could not write {}: {}", hpp_path.display(), e))?;
     Ok(hpp_path)
@@ -847,9 +871,11 @@ pub fn write_outputs<F: FnMut(&str)>(
     ));
     let (_, recovered) =
         recover_stock(cfg.input, &mut result, cfg.no_stock, &mut log);
+    let roblox_version = client_version(cfg.input, cfg.version);
     write_artifacts(
         cfg.out_dir,
         cfg.version,
+        &roblox_version,
         cfg.elapsed,
         cfg.link,
         cfg.banner,
