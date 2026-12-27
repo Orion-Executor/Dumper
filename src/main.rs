@@ -4,6 +4,7 @@
 mod orion_data;
 mod orion_signatures;
 mod orion_structs;
+mod hyperion;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use orion_data::*;
@@ -2076,6 +2077,8 @@ fn write_outputs(
     elapsed_s: f64,
     struct_body: &str,
     fflags: &[(String, u64)],
+    img: &[u8],
+    exe_path: &Path,
 ) -> std::io::Result<()> {
     fs::create_dir_all(out_dir)?;
 
@@ -2274,6 +2277,7 @@ fn write_outputs(
     ff.push_str("} // namespace FFlags\n\n");
     ff.push_str("} // namespace FFlagOffsets\n");
     fs::write(Path::new(out_dir).join("fflags.hpp"), ff)?;
+    let _ = hyperion::write_outputs(out_dir, exe_path, img, version, elapsed_s)?;
 
     let _ = (written, resolved, confirmed, lay_resolved, struct_count);
     Ok(())
@@ -2802,6 +2806,8 @@ fn main() {
         elapsed_s,
         &struct_res.body,
         &fflags,
+        &d.img,
+        exe_path,
     ) {
         fail(&format!("cannot write outputs: {}", e));
     }
