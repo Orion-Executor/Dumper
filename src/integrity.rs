@@ -841,9 +841,10 @@ pub fn write_artifacts(
     banner: bool,
     payload: &Payload,
     result: &ScanSets,
-    stock_path: Option<&Path>,
-    recovered: usize,
-) -> Result<(PathBuf, PathBuf), String> {
+    _stock_path: Option<&Path>,
+    _recovered: usize,
+) -> Result<PathBuf, String> {
+    let _ = (input, payload);
     let body = build_header(result);
     let header = if banner {
         format!(
@@ -857,21 +858,10 @@ pub fn write_artifacts(
     } else {
         body
     };
-    let hpp_path = out_dir.join("patches_dump.hpp");
-    let txt_path = out_dir.join("patches_dump.txt");
+    let hpp_path = out_dir.join("patches.hpp");
     fs::write(&hpp_path, header.as_bytes())
         .map_err(|e| format!("could not write {}: {}", hpp_path.display(), e))?;
-    let report = build_report(
-        input,
-        &payload.origin,
-        payload.base_rva,
-        result,
-        stock_path,
-        recovered,
-    );
-    fs::write(&txt_path, report.as_bytes())
-        .map_err(|e| format!("could not write {}: {}", txt_path.display(), e))?;
-    Ok((hpp_path, txt_path))
+    Ok(hpp_path)
 }
 
 pub fn write_outputs<F: FnMut(&str)>(

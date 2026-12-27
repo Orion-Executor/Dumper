@@ -2519,7 +2519,7 @@ fn usage(prog: &str) {
     eprintln!("with no outDir, writes to <exe folder>\\orion_out\\<build>\\");
     eprintln!("writes <outDir>\\<build>\\orion.json, offsets.hpp, encryptions.hpp,");
     eprintln!("       structs.hpp, fflags.hpp, hyperion.hpp, payload.bin,");
-    eprintln!("       patches_dump.hpp and patches_dump.txt");
+    eprintln!("       patches.hpp");
 }
 
 fn print_header(
@@ -3141,7 +3141,7 @@ fn main() {
         fmt_bytes(hyperion_info.payload_size),
     );
     if let Some(info) = &integrity_info {
-        done_line.push_str(&format!(" + patches_dump.hpp ({} patches)", info.total));
+        done_line.push_str(&format!(" + patches.hpp ({} patches)", info.total));
     }
     done_line.push_str(&format!(" -> {}", out_dir));
     st.done(&done_line);

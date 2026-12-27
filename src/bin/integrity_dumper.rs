@@ -103,9 +103,8 @@ fn main() {
         stock_path.as_deref(),
         recovered,
     ) {
-        Ok((hpp, txt)) => {
+        Ok(hpp) => {
             println!("[+] Wrote {}", hpp.display());
-            println!("[+] Wrote {}", txt.display());
             true
         }
         Err(e) => {
