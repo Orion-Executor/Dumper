@@ -2795,36 +2795,6 @@ fn build_function_table(img: &[u8], pdata_lo: u64, pdata_hi: u64, code_lo: u64, 
     merged
 }
 
-fn external_version_tag(exe_path: &Path, fallback: &str) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(n) = exe_path.file_name().and_then(|s| s.to_str()) {
-        parts.push(n.to_string());
-    }
-    if let Some(p) = exe_path.parent() {
-        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-            parts.push(n.to_string());
-        }
-    }
-    for part in parts {
-        let bytes = part.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_hexdigit() {
-                let st = i;
-                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                if i - st >= 16 {
-                    return part[st..i].to_string();
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-    fallback.to_string()
-}
-
 fn version_tag(exe_path: &Path, img: &[u8]) -> String {
     let name = exe_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let bytes = name.as_bytes();
@@ -5666,11 +5636,11 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(&format!("cannot write outputs: {}", e)),
     };
-    let ext_version = external_version_tag(exe_path, &version);
     if let Err(e) = external::write_file(
         &Path::new(out_dir).join("external.hpp"),
         &ext,
-        &ext_version,
+        &version,
+        elapsed_s,
     ) {
         fail(&format!("cannot write external.hpp: {}", e));
     }

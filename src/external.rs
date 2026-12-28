@@ -1759,77 +1759,19 @@ pub fn derive(ctx: &ExtCtx) -> ExternalHeader {
     out
 }
 
-fn utc_now() -> (u32, u32, u32, u32, u32) {
-    #[repr(C)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        day_of_week: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
-    }
-    #[cfg(windows)]
-    {
-        extern "system" {
-            fn GetSystemTime(st: *mut SystemTime) -> ();
-        }
-        let mut st = SystemTime {
-            year: 0,
-            month: 0,
-            day_of_week: 0,
-            day: 0,
-            hour: 0,
-            minute: 0,
-            second: 0,
-            milliseconds: 0,
-        };
-        unsafe {
-            GetSystemTime(&mut st);
-        }
-        return (
-            st.hour as u32,
-            st.minute as u32,
-            st.day as u32,
-            st.month as u32,
-            st.year as u32,
-        );
-    }
-    #[allow(unreachable_code)]
-    (0, 0, 1, 1, 1970)
-}
-
-pub fn render(ext: &ExternalHeader, version: &str) -> String {
-    let (hh, mm, dd, mo, yy) = utc_now();
+pub fn render(ext: &ExternalHeader, version: &str, elapsed_s: f64) -> String {
     let total = ext.total;
-    let ver = format!("version-{}", version);
-    let client = "RobloxPlayerBeta.exe (Windows x86_64)";
-    let dumped_at = format!("{:02}:{:02} {:02}/{:02}/{:04} (GMT)", hh, mm, dd, mo, yy);
-
+    let classes = ext.classes.len();
     let mut s = String::with_capacity(256 + total * 64);
-    let w = 61usize;
-    let line = |s: &mut String, text: &str, pad: bool| {
-        let mut body = text.to_string();
-        if pad {
-            while body.len() + 4 < w {
-                body.push(' ');
-            }
-        }
-        s.push_str("/*");
-        s.push_str(&body);
-        s.push('\n');
-    };
-    line(&mut s, " =============================================================", false);
-    line(&mut s, "                          rbxoffsets                         ", false);
-    line(&mut s, " -------------------------------------------------------------", false);
-    line(&mut s, &format!("  Offsets         : {} derived", total), true);
-    line(&mut s, &format!("  Roblox Version  : {}", ver), true);
-    line(&mut s, &format!("  Client          : {}", client), true);
-    line(&mut s, &format!("  Dumped At       : {}", dumped_at), true);
-    line(&mut s, " =============================================================", false);
-    s.push_str("*/\n\n#include <cstdint>\n\nnamespace Offsets {\n");
+    s.push_str(&format!(
+        "// Orion Dumper - {} - {} offsets ({} classes) - {:.2}s | {}\n",
+        version,
+        total,
+        classes,
+        elapsed_s,
+        crate::orion_data::K_HPP_LINK
+    ));
+    s.push_str("#include <cstdint>\n\nnamespace Offsets {\n");
     for (cls, props) in &ext.classes {
         s.push_str(&format!("    namespace {} {{\n", cls));
         let width = props.iter().map(|(n, _)| n.len()).max().unwrap_or(0) + 1;
@@ -1848,7 +1790,12 @@ pub fn render(ext: &ExternalHeader, version: &str) -> String {
     s
 }
 
-pub fn write_file(path: &std::path::Path, ext: &ExternalHeader, version: &str) -> std::io::Result<()> {
-    let text = render(ext, version);
+pub fn write_file(
+    path: &std::path::Path,
+    ext: &ExternalHeader,
+    version: &str,
+    elapsed_s: f64,
+) -> std::io::Result<()> {
+    let text = render(ext, version, elapsed_s);
     std::fs::write(path, text)
 }
