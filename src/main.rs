@@ -2830,6 +2830,10 @@ enum STag {
     AddrMinusV,
     AddrPlusV,
     AddrXorV,
+    StoredMinusBase,
+    StoredMinusImm,
+    StoredPlusBase,
+    StoredPlusImm,
 }
 
 fn gpr_idx(r: Register) -> i32 {
@@ -2905,12 +2909,21 @@ fn enc_mark_base(tags: &mut [STag; 16], ins: &Instruction, k: u32, d: i64) {
     }
 }
 
-fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
+fn classify_enc_tracked(insns: &[Instruction], d: i64, reset_control: bool) -> Vec<(u64, u8)> {
     let mut tags = [STag::None; 16];
-    let mut modes: Vec<u8> = Vec::new();
+    let mut modes: Vec<(u64, u8)> = Vec::new();
     for ins in insns {
         let m = ins.mnemonic();
         let oc = ins.op_count();
+        if reset_control
+            && matches!(
+                m,
+                Mnemonic::Call | Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3
+            )
+        {
+            tags = [STag::None; 16];
+            continue;
+        }
         if m == Mnemonic::Lea
             && oc == 2
             && ins.op_kind(0) == OpKind::Register
@@ -2952,7 +2965,7 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
             enc_mark_base(&mut tags, ins, 1, d);
             let (kind, t, _) = enc_operand(&tags, ins, 1, d);
             if kind == 2 {
-                modes.push(2);
+                modes.push((ins.ip(), 2));
             }
             let dst = ins.op_register(0);
             set_tag(&mut tags, dst, if kind == 1 { t } else { STag::None });
@@ -2990,9 +3003,9 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
                         && matches!(bt, STag::Addr | STag::PtrAddr));
                 if addr_is_field {
                     match st {
-                        STag::AddrMinusV => modes.push(2),
-                        STag::AddrPlusV => modes.push(1),
-                        STag::AddrXorV => modes.push(3),
+                        STag::AddrMinusV => modes.push((ins.ip(), 2)),
+                        STag::AddrPlusV => modes.push((ins.ip(), 1)),
+                        STag::AddrXorV => modes.push((ins.ip(), 3)),
                         _ => {}
                     }
                 }
@@ -3016,14 +3029,26 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
             let dt = tag_of(&tags, dst);
             let (sk, st, imm) = enc_operand(&tags, ins, 1, d);
             if sk == 2 {
-                modes.push(2);
+                modes.push((ins.ip(), 2));
                 set_tag(&mut tags, dst, STag::None);
                 continue;
             }
             if sk == 3 {
-                if m == Mnemonic::Add && dt == STag::BaseMinusS && imm == d {
+                if m == Mnemonic::Sub && dt == STag::StoredMinusBase && imm == d {
+                    modes.push((ins.ip(), 1));
+                    set_tag(&mut tags, dst, STag::None);
+                } else if m == Mnemonic::Add && dt == STag::StoredMinusBase {
+                    set_tag(&mut tags, dst, STag::None);
+                } else if m == Mnemonic::Add && dt == STag::StoredPlusBase && imm == d {
+                    modes.push((ins.ip(), 4));
+                    set_tag(&mut tags, dst, STag::None);
+                } else if m == Mnemonic::Add && dt == STag::BaseMinusS && imm > 0 {
                     set_tag(&mut tags, dst, STag::AddrMinusV);
-                    modes.push(2);
+                    modes.push((ins.ip(), 2));
+                } else if m == Mnemonic::Add && dt == STag::Stored && imm == d {
+                    set_tag(&mut tags, dst, STag::StoredPlusImm);
+                } else if m == Mnemonic::Sub && dt == STag::Stored && imm == d {
+                    set_tag(&mut tags, dst, STag::StoredMinusImm);
                 } else if m == Mnemonic::Add && dt == STag::None && imm == d {
                     set_tag(&mut tags, dst, STag::PtrAddr);
                 } else if dt != STag::None {
@@ -3034,13 +3059,17 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
             match m {
                 Mnemonic::Sub => {
                     if dt == STag::Stored && matches!(st, STag::Addr | STag::PtrAddr) {
-                        modes.push(1);
+                        modes.push((ins.ip(), 1));
                         set_tag(&mut tags, dst, STag::None);
                     } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::Stored {
-                        modes.push(2);
+                        modes.push((ins.ip(), 2));
                         set_tag(&mut tags, dst, STag::None);
                     } else if dt == STag::Base && st == STag::Stored {
                         set_tag(&mut tags, dst, STag::BaseMinusS);
+                    } else if dt == STag::Stored && st == STag::Base {
+                        set_tag(&mut tags, dst, STag::StoredMinusBase);
+                    } else if dt == STag::StoredMinusBase && st == STag::None {
+                        set_tag(&mut tags, dst, STag::StoredMinusBase);
                     } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::None {
                         set_tag(&mut tags, dst, STag::AddrMinusV);
                     } else if matches!(
@@ -3063,9 +3092,18 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
                 Mnemonic::Add => {
                     let da = matches!(dt, STag::Addr | STag::PtrAddr);
                     let sa = matches!(st, STag::Addr | STag::PtrAddr);
-                    if (da || dt == STag::Stored) && (sa || st == STag::Stored) && dt != st {
+                    if dt == STag::StoredPlusImm && st == STag::Base {
+                        modes.push((ins.ip(), 4));
+                        set_tag(&mut tags, dst, STag::None);
+                    } else if dt == STag::StoredPlusBase && st == STag::None {
+                        set_tag(&mut tags, dst, STag::StoredPlusBase);
+                    } else if (dt == STag::Stored && st == STag::Base)
+                        || (dt == STag::Base && st == STag::Stored)
+                    {
+                        set_tag(&mut tags, dst, STag::StoredPlusBase);
+                    } else if (da || dt == STag::Stored) && (sa || st == STag::Stored) && dt != st {
                         if (da && st == STag::Stored) || (dt == STag::Stored && sa) {
-                            modes.push(4);
+                            modes.push((ins.ip(), 4));
                         }
                         set_tag(&mut tags, dst, STag::None);
                     } else if da && st == STag::None {
@@ -3078,7 +3116,7 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
                     if (matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::Stored)
                         || (dt == STag::Stored && matches!(st, STag::Addr | STag::PtrAddr))
                     {
-                        modes.push(3);
+                        modes.push((ins.ip(), 3));
                         set_tag(&mut tags, dst, STag::None);
                     } else if matches!(dt, STag::Addr | STag::PtrAddr) && st == STag::None {
                         set_tag(&mut tags, dst, STag::AddrXorV);
@@ -3091,6 +3129,13 @@ fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
         }
     }
     modes
+}
+
+fn classify_enc(insns: &[Instruction], d: i64) -> Vec<u8> {
+    classify_enc_tracked(insns, d, false)
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect()
 }
 
 fn classify_enc_at(img: &[u8], site: u64, row: &EncRow) -> Option<u8> {
@@ -3137,6 +3182,717 @@ fn classify_enc_at(img: &[u8], site: u64, row: &EncRow) -> Option<u8> {
         dv?
     };
     classify_enc(&insns, d).into_iter().next()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EncSite {
+    addr: u64,
+    mode: u8,
+    disp: i64,
+    store: bool,
+}
+
+fn enc_merged_range_containing(d: &Dumper, va: u64) -> Option<(u64, u64)> {
+    let ft = &d.func_table;
+    if ft.is_empty() || va >= d.img.len() as u64 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = ft.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if ft[mid].0 <= va {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+    let mut first = lo - 1;
+    if va >= ft[first].1 {
+        return None;
+    }
+    let mut start = ft[first].0;
+    let mut end = ft[first].1;
+    while first > 0 {
+        let (pb, pe) = ft[first - 1];
+        if pe >= start {
+            if pb < start {
+                start = pb;
+            }
+            if pe > end {
+                end = pe;
+            }
+            first -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut idx = lo;
+    while idx < ft.len() {
+        let (b, e) = ft[idx];
+        if b <= end {
+            if e > end {
+                end = e;
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
+fn enc_find_jmp_sources(d: &Dumper, target: u64) -> Vec<u64> {
+    let img = &d.img;
+    let lo = d.code_lo as usize;
+    let hi = (d.code_hi as usize).min(img.len());
+    if lo >= hi || target == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = lo;
+    while i + 5 <= hi {
+        if img[i] == 0xE9 {
+            let rel = i32::from_le_bytes([
+                img[i + 1],
+                img[i + 2],
+                img[i + 3],
+                img[i + 4],
+            ]) as i64;
+            let t = i as i64 + 5 + rel;
+            if t > 0 && t as u64 == target {
+                if let Some(ins) = decode_at(img, i as u64) {
+                    if ins.mnemonic() == Mnemonic::Jmp {
+                        out.push(i as u64);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn enc_self_recursive_functions(d: &Dumper) -> Vec<(u64, u64)> {
+    let img = &d.img;
+    let lo = d.code_lo as usize;
+    let hi = (d.code_hi as usize).min(img.len());
+    if lo >= hi || d.func_table.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<u64> = d.func_table.iter().map(|x| x.0).collect();
+    let mut found: BTreeSet<u64> = BTreeSet::new();
+    let mut i = lo;
+    while i + 5 <= hi {
+        if img[i] == 0xE8 {
+            let rel = i32::from_le_bytes([
+                img[i + 1],
+                img[i + 2],
+                img[i + 3],
+                img[i + 4],
+            ]) as i64;
+            let t = i as i64 + 5 + rel;
+            if t > 0 && (t as u64) >= d.code_lo && (t as u64) < d.code_hi {
+                let tu = t as u64;
+                if starts.binary_search(&tu).is_ok() {
+                    if let Some((fs, _fe)) = enc_merged_range_containing(d, i as u64) {
+                        if fs == tu {
+                            found.insert(tu);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    for f in found {
+        if let Some((s, e)) = enc_merged_range_containing(d, f) {
+            if e.saturating_sub(s) <= 0x400 {
+                out.push((s, e));
+            }
+        }
+    }
+    out
+}
+
+fn enc_function_end(d: &Dumper, start: u64) -> Option<u64> {
+    let ft = &d.func_table;
+    if ft.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = ft.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if ft[mid].0 <= start {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+    let (b0, e0) = ft[lo - 1];
+    if start < b0 || start >= e0 {
+        return None;
+    }
+    let mut end = e0;
+    let mut idx = lo;
+    while idx < ft.len() {
+        let (b, e) = ft[idx];
+        if b <= end {
+            if e > end {
+                end = e;
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    Some(end)
+}
+
+fn enc_disasm_function(d: &Dumper, start: u64) -> Vec<Instruction> {
+    let img = &d.img;
+    let known = enc_function_end(d, start);
+    let limit = match known {
+        Some(e) => e.min(img.len() as u64),
+        None => (start + 0x8000).min(img.len() as u64),
+    };
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos < limit && pos < img.len() as u64 {
+        let ins = match decode_at(img, pos) {
+            Some(i) => i,
+            None => break,
+        };
+        if ins.mnemonic() == Mnemonic::Int3 {
+            break;
+        }
+        let len = ins.len() as u64;
+        if len == 0 {
+            break;
+        }
+        out.push(ins);
+        pos += len;
+    }
+    out
+}
+
+fn enc_candidate_disps(insns: &[Instruction]) -> Vec<i64> {
+    let mut set: BTreeSet<i64> = BTreeSet::new();
+    for ins in insns {
+        let m = ins.mnemonic();
+        if matches!(
+            m,
+            Mnemonic::Call | Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3
+        ) {
+            continue;
+        }
+        for k in 0..ins.op_count() {
+            if ins.op_kind(k) == OpKind::Memory {
+                let base = ins.memory_base();
+                let disp = ins.memory_displacement64() as i32 as i64;
+                if base != Register::None
+                    && base != Register::RIP
+                    && base != Register::RSP
+                    && base != Register::RBP
+                    && disp > 0
+                    && disp <= 0x10000
+                {
+                    set.insert(disp);
+                }
+            }
+        }
+        if matches!(m, Mnemonic::Add | Mnemonic::Sub) {
+            for k in 0..ins.op_count() {
+                if let Ok(v) = ins.try_immediate(k) {
+                    let dv = v as i64;
+                    if dv > 0 && dv <= 0x10000 {
+                        set.insert(dv);
+                    }
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn scan_enc_sites(d: &Dumper, start: u64) -> Vec<EncSite> {
+    let insns = enc_disasm_function(d, start);
+    let mut sites: BTreeSet<(u64, u8, i64)> = BTreeSet::new();
+    for dv in enc_candidate_disps(&insns) {
+        for (addr, mode) in classify_enc_tracked(&insns, dv, true) {
+            sites.insert((addr, mode, dv));
+        }
+    }
+    sites
+        .into_iter()
+        .map(|(addr, mode, disp)| {
+            let store = decode_at(&d.img, addr)
+                .map(|i| {
+                    i.mnemonic() == Mnemonic::Mov
+                        && i.op_count() >= 1
+                        && i.op_kind(0) == OpKind::Memory
+                        && i.memory_base() != Register::RIP
+                })
+                .unwrap_or(false);
+            EncSite {
+                addr,
+                mode,
+                disp,
+                store,
+            }
+        })
+        .collect()
+}
+
+fn enc_collapse_field_sites(sites: &[EncSite]) -> Vec<EncSite> {
+    let mut seen: BTreeSet<(u8, i64)> = BTreeSet::new();
+    let mut out: Vec<EncSite> = Vec::new();
+    for s in sites {
+        if seen.insert((s.mode, s.disp)) {
+            out.push(*s);
+        }
+    }
+    out
+}
+
+fn enc_insn_has_offset(ins: &Instruction, target: i64) -> bool {
+    if target <= 0 {
+        return false;
+    }
+    for k in 0..ins.op_count() {
+        match ins.op_kind(k) {
+            OpKind::Memory => {
+                let base = ins.memory_base();
+                if base == Register::RIP
+                    || base == Register::RSP
+                    || base == Register::RBP
+                {
+                    continue;
+                }
+                if ins.memory_displacement64() as i32 as i64 == target {
+                    return true;
+                }
+            }
+            OpKind::Register => {}
+            _ => {
+                if let Ok(v) = ins.try_immediate(k) {
+                    if v as i32 as i64 == target {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn enc_site_window(d: &Dumper, addr: u64) -> Vec<Instruction> {
+    if let Some((fs, _fe)) = enc_merged_range_containing(d, addr) {
+        let insns = enc_disasm_function(d, fs);
+        if let Some(idx) = insns.iter().position(|i| i.ip() == addr) {
+            return insns[idx..].to_vec();
+        }
+    }
+    let mut out = Vec::new();
+    let mut pos = addr;
+    let img_len = d.img.len() as u64;
+    while pos < img_len && out.len() < 32 {
+        let ins = match decode_at(&d.img, pos) {
+            Some(i) => i,
+            None => break,
+        };
+        let len = ins.len() as u64;
+        if len == 0 {
+            break;
+        }
+        out.push(ins);
+        pos += len;
+    }
+    out
+}
+
+fn enc_site_has_string_data_offset(d: &Dumper, site: &EncSite) -> bool {
+    let target = site.disp + 0x18;
+    if target <= 0 {
+        return false;
+    }
+    let win = enc_site_window(d, site.addr);
+    for (i, ins) in win.iter().take(10).enumerate() {
+        if i > 0
+            && matches!(
+                ins.mnemonic(),
+                Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3
+            )
+        {
+            break;
+        }
+        if enc_insn_has_offset(ins, target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn enc_site_looks_like_source_decode(d: &Dumper, site: &EncSite) -> bool {
+    let win = enc_site_window(d, site.addr);
+    let mut has_len = false;
+    let mut has_data = false;
+    for ins in win.iter().skip(1).take(10) {
+        if match ins.mnemonic() {
+            Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Int3 | Mnemonic::Call => true,
+            _ => false,
+        } {
+            break;
+        }
+        if enc_insn_has_offset(ins, 0x14) {
+            has_len = true;
+        }
+        if enc_insn_has_offset(ins, 0x18) {
+            has_data = true;
+        }
+    }
+    has_len && has_data
+}
+
+fn enc_decoded_span(d: &Dumper, start: u64) -> u64 {
+    let insns = enc_disasm_function(d, start);
+    match insns.last() {
+        Some(last) => last.ip() + last.len() as u64 - start,
+        None => 0,
+    }
+}
+
+fn enc_set_token(out: &mut [Option<u8>], name: &str, mode: Option<u8>) {
+    let mode = match mode {
+        Some(m) if (1..=4).contains(&m) => m,
+        _ => return,
+    };
+    if let Some(r) = K_ENC_ROWS.iter().find(|r| r.name == name) {
+        let tok = r.tok as usize;
+        if tok < out.len() {
+            out[tok] = Some(mode);
+        }
+    }
+}
+
+fn enc_anchor_rva(names: &[String], slots: &[Slot], qual: &str) -> u64 {
+    names
+        .iter()
+        .position(|n| n == qual)
+        .map(|i| slots[i].rva)
+        .unwrap_or(0)
+}
+
+fn resolve_enc_semantic(d: &Dumper, names: &[String], slots: &[Slot]) -> Vec<Option<u8>> {
+    let mut out: Vec<Option<u8>> = vec![None; K_WIT_ROWS.len()];
+
+    let free_rva = enc_anchor_rva(names, slots, "Orion::Luau::LuaFFreeproto");
+    if free_rva != 0 {
+        let sites = enc_collapse_field_sites(&scan_enc_sites(d, free_rva));
+        let order = [
+            "PROTO_LINEINFO",
+            "PROTO_LOCVARS",
+            "PROTO_UPVALUES",
+            "PROTO_DEBUGINSN",
+            "PROTO_TYPEINFO",
+        ];
+        if sites.len() >= order.len() {
+            for (i, name) in order.iter().enumerate() {
+                enc_set_token(&mut out, name, Some(sites[i].mode));
+            }
+        }
+    }
+
+    let runerror_rva = enc_anchor_rva(names, slots, "Orion::Luau::LuaGRunerror");
+    if runerror_rva != 0 {
+        for c in enc_direct_callees(d, runerror_rva) {
+            let cs = scan_enc_sites(d, c);
+            if cs.is_empty() {
+                continue;
+            }
+            let mut best_sub: Option<(bool, u64, u8)> = None;
+            for cc in enc_direct_callees(d, c) {
+                let ccs = scan_enc_sites(d, cc);
+                if ccs.is_empty() {
+                    continue;
+                }
+                let collapsed = enc_collapse_field_sites(&ccs);
+                let mode = match collapsed.first() {
+                    Some(s) => s.mode,
+                    None => continue,
+                };
+                let leaf = enc_direct_callees(d, cc).is_empty();
+                let span = enc_decoded_span(d, cc);
+                let better = match best_sub {
+                    None => true,
+                    Some((bleaf, bspan, _)) => {
+                        (leaf && !bleaf) || (leaf == bleaf && span < bspan)
+                    }
+                };
+                if better {
+                    best_sub = Some((leaf, span, mode));
+                }
+            }
+            if let Some((_, _, abs_mode)) = best_sub {
+                enc_set_token(&mut out, "PROTO_ABSLINEINFO", Some(abs_mode));
+                let collapsed = enc_collapse_field_sites(&cs);
+                let src = collapsed
+                    .iter()
+                    .find(|s| enc_site_looks_like_source_decode(d, s))
+                    .or_else(|| collapsed.first())
+                    .copied();
+                if let Some(s) = src {
+                    enc_set_token(&mut out, "PROTO_SOURCE", Some(s.mode));
+                }
+                break;
+            }
+        }
+    }
+
+    let traceback_rva = enc_anchor_rva(names, slots, "Orion::Luau::LuaBTraceback");
+    if traceback_rva != 0 {
+        for c in enc_direct_callees(d, traceback_rva) {
+            let cs = scan_enc_sites(d, c);
+            if cs.is_empty() {
+                continue;
+            }
+            let collapsed = enc_collapse_field_sites(&cs);
+            if let Some(s) = collapsed
+                .iter()
+                .find(|s| enc_site_has_string_data_offset(d, s))
+            {
+                enc_set_token(&mut out, "PROTO_DEBUGNAME", Some(s.mode));
+                break;
+            }
+        }
+    }
+
+    let setmeta_rva = enc_anchor_rva(names, slots, "Orion::Luau::LuaBSetmetatable");
+    if setmeta_rva != 0 {
+        let collapsed = enc_collapse_field_sites(&scan_enc_sites(d, setmeta_rva));
+        if let Some(s) = collapsed.first() {
+            enc_set_token(&mut out, "UDATA_META", Some(s.mode));
+        }
+    }
+
+    let resume_rva = enc_anchor_rva(names, slots, "Orion::Luau::LuaResume");
+    if resume_rva != 0 {
+        let collapsed = enc_collapse_field_sites(&scan_enc_sites(d, resume_rva));
+        if let Some(s) = collapsed.first() {
+            enc_set_token(&mut out, "CLOSURE_CONT", Some(s.mode));
+        }
+    }
+
+    if free_rva != 0 {
+        let mut chosen: Option<Vec<EncSite>> = None;
+        for j in enc_find_jmp_sources(d, free_rva) {
+            let (fs, _fe) = match enc_merged_range_containing(d, j) {
+                Some(x) => x,
+                None => continue,
+            };
+            let collapsed = enc_collapse_field_sites(&scan_enc_sites(d, fs));
+            if collapsed.len() >= 2 {
+                chosen = Some(collapsed);
+                break;
+            }
+            if chosen.is_none() && !collapsed.is_empty() {
+                chosen = Some(collapsed);
+            }
+        }
+        if let Some(c) = chosen {
+            enc_set_token(&mut out, "LSTATE_STACKSIZE", Some(c[0].mode));
+            if c.len() >= 2 {
+                enc_set_token(&mut out, "TSTRING_HASH", Some(c[1].mode));
+            }
+        }
+    }
+
+    let mut best_userdata: Option<(u64, u8)> = None;
+    for (fs, fe) in enc_self_recursive_functions(d) {
+        let ss = scan_enc_sites(d, fs);
+        let stores: Vec<EncSite> = ss
+            .iter()
+            .filter(|s| s.store)
+            .copied()
+            .collect();
+        let collapsed = enc_collapse_field_sites(&stores);
+        if collapsed.len() != 1 {
+            continue;
+        }
+        let span = fe.saturating_sub(fs);
+        if best_userdata.map(|(b, _)| span < b).unwrap_or(true) {
+            best_userdata = Some((span, collapsed[0].mode));
+        }
+    }
+    if let Some((_, mode)) = best_userdata {
+        enc_set_token(&mut out, "PROTO_USERDATA", Some(mode));
+    }
+
+    out
+}
+
+fn enc_direct_callees(d: &Dumper, start: u64) -> Vec<u64> {
+    let insns = enc_disasm_function(d, start);
+    let mut out: Vec<u64> = Vec::new();
+    for ins in insns {
+        if ins.mnemonic() != Mnemonic::Call || ins.op_count() < 1 {
+            continue;
+        }
+        match ins.op0_kind() {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                let t = ins.near_branch_target();
+                if t >= d.code_lo && t < d.code_hi && t < d.img.len() as u64 && !out.contains(&t) {
+                    out.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn debug_enc_semantics(d: &Dumper, names: &[String], slots: &[Slot]) {
+    if std::env::var_os("ORION_ENC_DEBUG").is_none() {
+        return;
+    }
+    let mut r2q: HashMap<u64, &str> = HashMap::new();
+    for (i, q) in names.iter().enumerate() {
+        if slots[i].rva != 0 {
+            r2q.insert(slots[i].rva, q.as_str());
+        }
+    }
+    let quals = [
+        "Orion::Luau::LuaFFreeproto",
+        "Orion::Luau::LuaGRunerror",
+        "Orion::Luau::LuaBTraceback",
+        "Orion::Luau::LuaBSetmetatable",
+        "Orion::Luau::LuaResume",
+        "Orion::Luau::LuaCDump",
+        "Orion::Luau::RequireBypassFn",
+    ];
+    for q in quals {
+        let rva = names
+            .iter()
+            .position(|n| n == q)
+            .map(|i| slots[i].rva)
+            .unwrap_or(0);
+        if rva == 0 {
+            println!("  enc-debug {} unresolved", q);
+            continue;
+        }
+        let sites = scan_enc_sites(d, rva);
+        println!(
+            "  enc-debug {} @ {:#x} sites {}: {:?}",
+            q,
+            rva,
+            sites.len(),
+            sites
+                .iter()
+                .map(|s| (format!("{:#x}", s.addr), s.mode, format!("{:#x}", s.disp)))
+                .collect::<Vec<_>>()
+        );
+        let callees = enc_direct_callees(d, rva);
+        for c in callees {
+            let cs = scan_enc_sites(d, c);
+            if !cs.is_empty() {
+                println!(
+                    "    callee {:#x} {} sites {}: {:?}",
+                    c,
+                    r2q.get(&c).copied().unwrap_or(""),
+                    cs.len(),
+                    cs.iter()
+                        .map(|s| (format!("{:#x}", s.addr), s.mode, format!("{:#x}", s.disp)))
+                        .collect::<Vec<_>>()
+                );
+                if q == "Orion::Luau::LuaGRunerror" {
+                    for cc in enc_direct_callees(d, c) {
+                        let ccs = scan_enc_sites(d, cc);
+                        if !ccs.is_empty() {
+                            println!(
+                                "      subcallee {:#x} {} sites {}: {:?} collapsed {:?}",
+                                cc,
+                                r2q.get(&cc).copied().unwrap_or(""),
+                                ccs.len(),
+                                ccs.iter()
+                                    .map(|s| (
+                                        format!("{:#x}", s.addr),
+                                        s.mode,
+                                        format!("{:#x}", s.disp),
+                                        s.store
+                                    ))
+                                    .collect::<Vec<_>>(),
+                                enc_collapse_field_sites(&ccs)
+                                    .iter()
+                                    .map(|s| (format!("{:#x}", s.addr), s.mode, format!("{:#x}", s.disp)))
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let free_rva = names
+        .iter()
+        .position(|n| n == "Orion::Luau::LuaFFreeproto")
+        .map(|i| slots[i].rva)
+        .unwrap_or(0);
+    if free_rva != 0 {
+        for j in enc_find_jmp_sources(d, free_rva) {
+            if let Some((fs, fe)) = enc_merged_range_containing(d, j) {
+                let ss = scan_enc_sites(d, fs);
+                println!(
+                    "  enc-debug jmp-to-free @ {:#x} in {:#x}..{:#x} sites {}: {:?} collapsed {:?}",
+                    j,
+                    fs,
+                    fe,
+                    ss.len(),
+                    ss.iter()
+                        .map(|s| (
+                            format!("{:#x}", s.addr),
+                            s.mode,
+                            format!("{:#x}", s.disp),
+                            s.store
+                        ))
+                        .collect::<Vec<_>>(),
+                    enc_collapse_field_sites(&ss)
+                        .iter()
+                        .map(|s| (format!("{:#x}", s.addr), s.mode, format!("{:#x}", s.disp)))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+    for (fs, fe) in enc_self_recursive_functions(d) {
+        let ss = scan_enc_sites(d, fs);
+        let enc_stores: Vec<_> = ss.iter().filter(|s| s.store).collect();
+        if !enc_stores.is_empty() {
+            println!(
+                "  enc-debug self-rec {:#x}..{:#x} size {:#x} sites {} stores {}: {:?}",
+                fs,
+                fe,
+                fe - fs,
+                ss.len(),
+                enc_stores.len(),
+                ss.iter()
+                    .map(|s| (
+                        format!("{:#x}", s.addr),
+                        s.mode,
+                        format!("{:#x}", s.disp),
+                        s.store
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }
 
 fn decode_witness_disp(img: &[u8], off: usize) -> Option<u32> {
@@ -3219,6 +3975,8 @@ fn substitute_structs(
 
 struct StructRes {
     body: String,
+    locals: Vec<Option<i64>>,
+    enc_by_tok: Vec<Option<u8>>,
     fields_ok: usize,
     fields_total: usize,
     witness_ok: usize,
@@ -3455,6 +4213,8 @@ fn resolve_structs(d: &Dumper, progress: &mut Progress) -> StructRes {
     let (body, fsub, esub) = substitute_structs(&locals, &enc_by_tok);
     StructRes {
         body,
+        locals,
+        enc_by_tok,
         fields_ok: fsub,
         fields_total: nw,
         witness_ok,
@@ -4224,7 +4984,7 @@ fn main() {
         .filter(|(v, c)| v.is_some() && !**c)
         .count();
     let mut sp = Progress::new(d.img.len() as u64, progress_on);
-    let struct_res = resolve_structs(&d, &mut sp);
+    let mut struct_res = resolve_structs(&d, &mut sp);
     st.done(&format!(
         "rva recipes {}/{}  layout recipes {}/{}  fields {}/{} (witness {}/{}, {} conflicts)  enc {}/{}",
         sig_r_hits,
@@ -4697,6 +5457,7 @@ fn main() {
             }
         }
     }
+    debug_enc_semantics(&d, &names, &slots);
     let mut rva_starts = 0usize;
     let mut rva_entries = 0usize;
     let mut rva_interior = 0usize;
@@ -4724,6 +5485,31 @@ fn main() {
             chain_ok += 1;
         }
     }
+    let sem_enc = resolve_enc_semantic(&d, &names, &slots);
+    let mut merged_enc = struct_res.enc_by_tok.clone();
+    for (i, m) in sem_enc.iter().enumerate() {
+        if m.is_some() && i < merged_enc.len() {
+            merged_enc[i] = *m;
+        }
+    }
+    if std::env::var_os("ORION_ENC_DEBUG").is_some() {
+        let rows: Vec<String> = K_ENC_ROWS
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}={}",
+                    r.name,
+                    merged_enc.get(r.tok as usize).copied().flatten().unwrap_or(0)
+                )
+            })
+            .collect();
+        println!("  enc-debug semantic {}", rows.join(" "));
+    }
+    let (body, fsub, esub) = substitute_structs(&struct_res.locals, &merged_enc);
+    struct_res.body = body;
+    struct_res.enc_by_tok = merged_enc;
+    struct_res.fields_ok = fsub;
+    struct_res.enc_ok = esub;
     let cur_profile = profile::Profile {
         build: version.clone(),
         client_build: client_build.clone(),
