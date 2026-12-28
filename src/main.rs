@@ -5,6 +5,7 @@ mod orion_data;
 mod orion_signatures;
 mod orion_structs;
 mod hyperion;
+mod external;
 mod profile;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
@@ -2792,6 +2793,36 @@ fn build_function_table(img: &[u8], pdata_lo: u64, pdata_hi: u64, code_lo: u64, 
         merged.push((b, e));
     }
     merged
+}
+
+fn external_version_tag(exe_path: &Path, fallback: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(n) = exe_path.file_name().and_then(|s| s.to_str()) {
+        parts.push(n.to_string());
+    }
+    if let Some(p) = exe_path.parent() {
+        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+            parts.push(n.to_string());
+        }
+    }
+    for part in parts {
+        let bytes = part.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_hexdigit() {
+                let st = i;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i - st >= 16 {
+                    return part[st..i].to_string();
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    fallback.to_string()
 }
 
 fn version_tag(exe_path: &Path, img: &[u8]) -> String {
@@ -5595,6 +5626,28 @@ fn main() {
     let fflags = scan_fflags(&d.img, &b);
     let st = Stage::begin(9, STAGES, "Writing outputs");
     let elapsed_s = wall.elapsed().as_secs_f64();
+    let ext_dump = std::env::var_os("ORION_EXT_DUMP").map(std::path::PathBuf::from);
+    let mut fake_datamodel = 0u64;
+    for i in 0..names.len() {
+        if names[i] == "Orion::Engine::FakeDatamodel" && slots[i].rva != 0 {
+            fake_datamodel = slots[i].rva;
+        }
+    }
+    let ext = external::derive(&external::ExtCtx {
+        img: &d.img,
+        base: pe_image_base(&d.img),
+        text_lo: code_lo,
+        text_hi: code_hi,
+        rdata_lo: b.rdata_lo,
+        rdata_hi: b.rdata_hi,
+        data_lo: b.data_lo,
+        data_hi: b.data_hi,
+        funcs: &d.func_table,
+        data_refs: &d.data_refs,
+        fake_datamodel,
+        debug: std::env::var_os("ORION_EXT_DEBUG").is_some(),
+        dump: ext_dump.as_deref(),
+    });
     let hyperion_info = match write_outputs(
         out_dir,
         &names,
@@ -5613,15 +5666,25 @@ fn main() {
         Ok(v) => v,
         Err(e) => fail(&format!("cannot write outputs: {}", e)),
     };
+    let ext_version = external_version_tag(exe_path, &version);
+    if let Err(e) = external::write_file(
+        &Path::new(out_dir).join("external.hpp"),
+        &ext,
+        &ext_version,
+    ) {
+        fail(&format!("cannot write external.hpp: {}", e));
+    }
     let (struct_count, field_count, _enc_count) = struct_stats(&struct_res.body);
     let mut done_line = format!(
-        "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({})",
+        "orion.json ({}) + offsets.hpp ({}) + encryptions.hpp ({}/{} enc) + structs.hpp ({} structs, {} offsets) + external.hpp ({} classes, {} offsets) + fflags.hpp ({}) + hyperion.hpp ({} services, {} imports) + payload.bin ({})",
         names.len() + lay_ok,
         K_HPP_QUALS.len(),
         struct_res.enc_ok,
         struct_res.enc_total,
         struct_count,
         field_count,
+        ext.classes.len(),
+        ext.total,
         fflags.len(),
         hyperion_info.services,
         hyperion_info.imports,
