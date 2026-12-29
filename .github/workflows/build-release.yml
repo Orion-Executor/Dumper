@@ -32,16 +32,11 @@ jobs:
         run: |
           $sha = "${{ github.sha }}"
           $short = $sha.Substring(0, 7)
-          $stage = "dist/orion_dumper-windows-x64-$short"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target/release/orion_dumper.exe "$stage/orion_dumper.exe"
-          if (Test-Path README.md) {
-            Copy-Item README.md "$stage/README.md"
-          }
-          $archive = "dist/orion_dumper-windows-x64-$short.zip"
-          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = "dist/orion_dumper-windows-x64-$short.exe"
+          Copy-Item target/release/orion_dumper.exe $exe
           "RELEASE_TAG=build-$short" >> $env:GITHUB_ENV
-          "RELEASE_FILE=$archive" >> $env:GITHUB_ENV
+          "RELEASE_FILE=$exe" >> $env:GITHUB_ENV
           "RELEASE_NAME=orion_dumper $short" >> $env:GITHUB_ENV
 
       - name: Upload artifact
